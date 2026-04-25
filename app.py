@@ -98,10 +98,13 @@ with gr.Blocks(title="Cloud Arena RL") as demo:
         eval_btn.click(run_math_evaluation, outputs=eval_output)
 
     with gr.Tab("🧠 LLM RL"):
-        gr.Markdown("### LLM Model — Llama 3.1 8B + REINFORCE + LoRA")
-        gr.Markdown("> ⚠️ Requires `HF_TOKEN` secret set in Space settings + accepted model license")
-        llm_model = gr.Textbox(value="meta-llama/Llama-3.1-8B", label="Model Name")
-        llm_iters = gr.Number(value=200, label="Training Iterations")
+        gr.Markdown("### Multi-Model RL Benchmark — REINFORCE + LoRA")
+        gr.Markdown("> Comma-separate model names to benchmark multiple models sequentially")
+        llm_model = gr.Textbox(
+            value="unsloth/Qwen2.5-Math-7B-Instruct-bnb-4bit, unsloth/gemma-2b-it-bnb-4bit, unsloth/llama-3-8b-Instruct-bnb-4bit",
+            label="Model(s) — comma-separated for multi-model benchmark"
+        )
+        llm_iters = gr.Number(value=200, label="Training Iterations per Model")
         llm_steps = gr.Number(value=15, label="Steps per Episode")
         llm_btn = gr.Button("🚀 Start LLM Training", variant="primary")
         llm_output = gr.Textbox(label="Training Log", lines=15)
