@@ -71,7 +71,7 @@ def run_bosses():
         return f"❌ Error: {e}"
 
 
-with gr.Blocks(title="Cloud Arena RL", theme=gr.themes.Base()) as demo:
+with gr.Blocks(title="Cloud Arena RL") as demo:
     gr.Markdown("# ☁️ Cloud Arena — Mathematical Model RL")
     gr.Markdown("MaskablePPO training on a multi-objective cloud ops environment.")
 
@@ -93,4 +93,4 @@ with gr.Blocks(title="Cloud Arena RL", theme=gr.themes.Base()) as demo:
         boss_btn.click(run_bosses, outputs=boss_output)
 
 if __name__ == "__main__":
-    demo.launch(server_name="0.0.0.0", server_port=7860)
+    demo.launch(server_name="0.0.0.0", server_port=7860, theme=gr.themes.Base())
