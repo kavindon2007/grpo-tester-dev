@@ -1,0 +1,9 @@
+# ── Mathematical Model RL Dependencies ONLY ──
+# DO NOT add transformers/peft/trl here — those belong to the LLM model
+gymnasium>=0.29.0
+stable-baselines3>=2.3.0
+sb3-contrib>=2.3.0
+numpy>=1.24.0
+torch>=2.0.0
+matplotlib>=3.7.0
+gradio>=4.0.0

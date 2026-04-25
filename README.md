@@ -1,11 +1,22 @@
 ---
 title: Openenv
-emoji: 👁
-colorFrom: red
-colorTo: pink
+emoji: ☁️
+colorFrom: blue
+colorTo: purple
 sdk: docker
 pinned: false
-short_description: this the working environment
+short_description: Cloud Arena Mathematical Model RL Training
 ---
 
-Check out the configuration reference at https://huggingface.co/docs/hub/spaces-config-reference
+# Cloud Arena — Mathematical Model RL Training
+
+Multi-objective cloud operations RL environment trained with **MaskablePPO**.
+
+This is the **Mathematical Model** (MLP + stable-baselines3), NOT the LLM model.
+
+## Features
+- 125-dim observation space, 150 discrete actions
+- 6-phase curriculum learning
+- Action masking, fog-of-war, chaos events
+- Boss fight evaluation scenarios
+- Interactive training dashboard
