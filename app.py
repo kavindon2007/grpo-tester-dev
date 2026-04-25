@@ -58,8 +58,6 @@ def run_llm_training(model_name, num_iterations, steps_per_episode):
     from cloud_arena.llm_training import train_llm
     try:
         iters = int(num_iterations)
-        if iters > 50:
-            iters = 50  # cap at 50 for 8B models to avoid timeout
         all_rewards, full_log, graph_path, log_text = train_llm(
             model_name=model_name,
             num_iterations=iters,
@@ -103,8 +101,8 @@ with gr.Blocks(title="Cloud Arena RL") as demo:
         gr.Markdown("### LLM Model — Llama 3.1 8B + REINFORCE + LoRA")
         gr.Markdown("> ⚠️ Requires `HF_TOKEN` secret set in Space settings + accepted model license")
         llm_model = gr.Textbox(value="meta-llama/Llama-3.1-8B", label="Model Name")
-        llm_iters = gr.Number(value=10, label="Training Iterations (max 50 for 8B)")
-        llm_steps = gr.Number(value=5, label="Steps per Episode")
+        llm_iters = gr.Number(value=200, label="Training Iterations")
+        llm_steps = gr.Number(value=15, label="Steps per Episode")
         llm_btn = gr.Button("🚀 Start LLM Training", variant="primary")
         llm_output = gr.Textbox(label="Training Log", lines=15)
         llm_img = gr.Image(label="Results")

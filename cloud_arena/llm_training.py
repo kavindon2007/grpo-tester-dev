@@ -26,6 +26,11 @@ from cloud_arena.llm_environment import SB3Adapter, Action, AWSCostEnv
 ACTION_NAMES = {0: "NOOP", 1: "CHECK_DEPS", 2: "RESIZE", 3: "STOP", 4: "DELETE"}
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
+# ── GPU Optimization Constants ────────────────────────────────────────────────
+GRAD_ACCUM_STEPS = 4       # accumulate gradients over N episodes before stepping
+MAX_SEQ_LEN = 1024         # longer context = more GPU work per forward pass
+MAX_GEN_TOKENS = 256       # more generation tokens per step
+
 
 def format_prompt(state_dict):
     resources_text = ""
@@ -68,10 +73,11 @@ def extract_action_and_reasoning(response_text):
     return action, reasoning
 
 
-def policy_gradient_step(model, tokenizer, prompt, response_text, reward, optimizer):
+def compute_pg_loss(model, tokenizer, prompt, response_text, reward):
+    """Compute REINFORCE loss WITHOUT stepping optimizer (for gradient accumulation)."""
     full_text = prompt + response_text
-    encodings = tokenizer(full_text, return_tensors="pt", truncation=True, max_length=512).to(DEVICE)
-    prompt_encodings = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=512)
+    encodings = tokenizer(full_text, return_tensors="pt", truncation=True, max_length=MAX_SEQ_LEN).to(DEVICE)
+    prompt_encodings = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=MAX_SEQ_LEN)
     prompt_len = prompt_encodings["input_ids"].shape[1]
 
     outputs = model(**encodings, labels=encodings["input_ids"])
@@ -89,16 +95,14 @@ def policy_gradient_step(model, tokenizer, prompt, response_text, reward, optimi
     token_log_probs = log_probs.gather(2, targets.unsqueeze(-1)).squeeze(-1)
     avg_log_prob = token_log_probs.mean()
 
-    loss = -reward * avg_log_prob
-    optimizer.zero_grad()
-    loss.backward()
-    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-    optimizer.step()
+    scaled_reward = reward / 10.0
+    loss = -scaled_reward * avg_log_prob
+    loss.backward()  # accumulate gradient, don't step yet
     return loss.item()
 
 
 def run_episode(model, tokenizer, env, is_training=False, optimizer=None,
-                steps_per_episode=5, max_new_tokens=128):
+                steps_per_episode=15):
     obs, info = env.reset()
     state_dict = env.core._get_internal_state()
     done = False
@@ -107,14 +111,20 @@ def run_episode(model, tokenizer, env, is_training=False, optimizer=None,
     reasoning_log = []
     losses = []
 
+    # Accumulate gradients across all steps in the episode
+    if is_training and optimizer is not None:
+        optimizer.zero_grad()
+
     while not done and step_count < steps_per_episode:
         prompt = format_prompt(state_dict)
-        inputs = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=512)
+        inputs = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=MAX_SEQ_LEN)
         input_ids = inputs["input_ids"].to(DEVICE)
+        attention_mask = inputs["attention_mask"].to(DEVICE)
 
         with torch.no_grad():
             gen_outputs = model.generate(
-                input_ids, max_new_tokens=max_new_tokens,
+                input_ids, attention_mask=attention_mask,
+                max_new_tokens=MAX_GEN_TOKENS,
                 do_sample=True, temperature=0.7, top_p=0.95,
                 pad_token_id=tokenizer.pad_token_id,
             )
@@ -137,18 +147,18 @@ def run_episode(model, tokenizer, env, is_training=False, optimizer=None,
         })
 
         if is_training and optimizer is not None:
-            loss = policy_gradient_step(model, tokenizer, prompt, response_text, reward, optimizer)
+            loss = compute_pg_loss(model, tokenizer, prompt, response_text, reward)
             losses.append(loss)
 
         obs = next_obs
         state_dict = env.core._get_internal_state()
         step_count += 1
 
-    return episode_reward, reasoning_log
+    return episode_reward, reasoning_log, losses
 
 
 def train_llm(model_name="meta-llama/Llama-3.1-8B",
-              num_iterations=10, steps_per_episode=5, learning_rate=5e-5,
+              num_iterations=200, steps_per_episode=15, learning_rate=2e-6,
               progress_callback=None):
     """
     Full LLM RL training pipeline. Returns (all_rewards, full_log, graph_path).
@@ -173,6 +183,7 @@ def train_llm(model_name="meta-llama/Llama-3.1-8B",
     tokenizer = AutoTokenizer.from_pretrained(model_name, token=hf_token)
     model = AutoModelForCausalLM.from_pretrained(
         model_name, torch_dtype=torch.bfloat16, token=hf_token,
+        attn_implementation="flash_attention_2",
     ).to(DEVICE)
 
     lora_config = LoraConfig(
@@ -201,27 +212,38 @@ def train_llm(model_name="meta-llama/Llama-3.1-8B",
     # Pre-training eval
     log("\n▶ PRE-TRAINING EVAL")
     model.eval()
-    pre_reward, pre_log_data = run_episode(model, tokenizer, env, steps_per_episode=steps_per_episode)
+    pre_reward, pre_log_data, _ = run_episode(model, tokenizer, env, steps_per_episode=steps_per_episode)
     all_rewards.append(pre_reward)
     full_log.append({"phase": "pre-training", "reward": pre_reward, "reasoning": pre_log_data})
     log(f"  Reward: {pre_reward:+.3f}")
 
     # Training
-    log(f"\n▶ TRAINING ({num_iterations} iterations)")
+    log(f"\n▶ TRAINING ({num_iterations} iterations, grad_accum={GRAD_ACCUM_STEPS})")
     model.train()
     for i in range(num_iterations):
-        reward, train_log_data = run_episode(
+        reward, train_log_data, ep_losses = run_episode(
             model, tokenizer, env, is_training=True, optimizer=optimizer,
             steps_per_episode=steps_per_episode,
         )
         all_rewards.append(reward)
         full_log.append({"phase": f"training-{i+1}", "reward": reward, "reasoning": train_log_data})
+
+        # Step optimizer every GRAD_ACCUM_STEPS episodes (batched update)
+        if (i + 1) % GRAD_ACCUM_STEPS == 0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+            optimizer.zero_grad()
+
         log(f"  Iter {i+1}/{num_iterations}: reward={reward:+.3f}")
+
+    # Final optimizer step for remaining accumulated gradients
+    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+    optimizer.step()
 
     # Post-training eval
     log("\n▶ POST-TRAINING EVAL")
     model.eval()
-    post_reward, post_log_data = run_episode(model, tokenizer, env, steps_per_episode=steps_per_episode)
+    post_reward, post_log_data, _ = run_episode(model, tokenizer, env, steps_per_episode=steps_per_episode)
     all_rewards.append(post_reward)
     full_log.append({"phase": "post-training", "reward": post_reward, "reasoning": post_log_data})
     log(f"  Reward: {post_reward:+.3f}")
