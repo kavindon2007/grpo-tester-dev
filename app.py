@@ -18,7 +18,10 @@ os.makedirs("./outputs", exist_ok=True)
 def run_math_training(timesteps):
     from cloud_arena.training import train_model
     try:
-        model, callback, _ = train_model(total_timesteps=int(timesteps))
+        ts = max(int(timesteps), 5000)  # minimum 5000 to avoid sampling errors
+        if int(timesteps) < 5000:
+            print(f"⚠️ Timesteps too low ({int(timesteps)}), using minimum 5000")
+        model, callback, _ = train_model(total_timesteps=ts)
         from cloud_arena.visualization import generate_dashboard
         img_path = generate_dashboard(callback, "outputs/dashboard.png")
         summary = (
@@ -94,9 +97,9 @@ with gr.Blocks(title="Cloud Arena RL") as demo:
         eval_btn.click(run_math_evaluation, outputs=eval_output)
 
     with gr.Tab("🧠 LLM RL"):
-        gr.Markdown("### LLM Model — Gemma 7B + REINFORCE + LoRA")
+        gr.Markdown("### LLM Model — Llama 3.1 8B + REINFORCE + LoRA")
         gr.Markdown("> ⚠️ Requires `HF_TOKEN` secret set in Space settings + accepted model license")
-        llm_model = gr.Textbox(value="google/gemma-7b-it", label="Model Name")
+        llm_model = gr.Textbox(value="meta-llama/Llama-3.1-8B", label="Model Name")
         llm_iters = gr.Number(value=10, label="Training Iterations")
         llm_steps = gr.Number(value=5, label="Steps per Episode")
         llm_btn = gr.Button("🚀 Start LLM Training", variant="primary")

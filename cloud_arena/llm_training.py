@@ -1,5 +1,5 @@
 # ============================================================
-# LLM RL Training — LLaMA 3.1 8B + REINFORCE + LoRA
+# LLM RL Training — Llama 3.1 8B + REINFORCE + LoRA
 # This is the LLM model, SEPARATE from the mathematical model.
 # Uses AWSCostEnv (llm_environment.py), NOT CloudArenaEnv.
 # ============================================================
@@ -147,7 +147,7 @@ def run_episode(model, tokenizer, env, is_training=False, optimizer=None,
     return episode_reward, reasoning_log
 
 
-def train_llm(model_name="google/gemma-7b-it",
+def train_llm(model_name="meta-llama/Llama-3.1-8B",
               num_iterations=10, steps_per_episode=5, learning_rate=5e-5,
               progress_callback=None):
     """
