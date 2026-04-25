@@ -1,7 +1,8 @@
 """
-Cloud Arena — Mathematical Model RL Training on HF Spaces
-This is the MATHEMATICAL model (MaskablePPO + MLP), NOT the LLM model.
-The LLM model (cell5_ppo.py) is a SEPARATE system.
+Cloud Arena — RL Training on HF Spaces
+Two SEPARATE models:
+  1. Mathematical Model (MaskablePPO + MLP) — tab "Math RL"
+  2. LLM Model (LLaMA 3.1 8B + REINFORCE + LoRA) — tab "LLM RL"
 """
 
 import os
@@ -11,25 +12,17 @@ import numpy as np
 os.makedirs("./models", exist_ok=True)
 os.makedirs("./outputs", exist_ok=True)
 
-# Global state
-training_state = {"model": None, "callback": None, "status": "idle"}
 
+# ── Mathematical Model Training ──────────────────────────────────────────────
 
-def run_training(timesteps):
+def run_math_training(timesteps):
     from cloud_arena.training import train_model
-    training_state["status"] = "training"
     try:
-        ts = int(timesteps)
-        model, callback, _ = train_model(total_timesteps=ts)
-        training_state["model"] = model
-        training_state["callback"] = callback
-        training_state["status"] = "done"
-
+        model, callback, _ = train_model(total_timesteps=int(timesteps))
         from cloud_arena.visualization import generate_dashboard
         img_path = generate_dashboard(callback, "outputs/dashboard.png")
-
         summary = (
-            f"✅ Training Complete\n"
+            f"✅ Math Model Training Complete\n"
             f"Episodes: {len(callback.episode_rewards)}\n"
             f"Final Phase: {callback.current_level}\n"
             f"EMA Win Rate: {callback.ema_win_rate*100:.1f}%\n"
@@ -37,11 +30,10 @@ def run_training(timesteps):
         )
         return summary, img_path
     except Exception as e:
-        training_state["status"] = "error"
         return f"❌ Error: {e}", None
 
 
-def run_evaluation():
+def run_math_evaluation():
     from cloud_arena.evaluation import evaluate_model
     try:
         results = evaluate_model()
@@ -50,47 +42,68 @@ def run_evaluation():
         sec = np.mean(results["security_score"])
         sav = np.mean(results["savings_pct"])
         return (
-            f"Win Rate: {wr:.1f}%\n"
-            f"Cost Score: {cost:.3f}\n"
-            f"Security: {sec:.3f}\n"
-            f"Savings: {sav:.1f}%"
+            f"Win Rate: {wr:.1f}%\nCost Score: {cost:.3f}\n"
+            f"Security: {sec:.3f}\nSavings: {sav:.1f}%"
         )
     except Exception as e:
         return f"❌ Error: {e}"
 
 
-def run_bosses():
-    from cloud_arena.evaluation import run_boss_fights, BOSS_NAMES
-    try:
-        scores = run_boss_fights()
-        lines = [f"{BOSS_NAMES[k]}: {v:.1f}%" for k, v in scores.items()]
-        overall = np.mean(list(scores.values()))
-        lines.append(f"\nOverall: {overall:.1f}%")
-        return "\n".join(lines)
-    except Exception as e:
-        return f"❌ Error: {e}"
+# ── LLM Model Training ───────────────────────────────────────────────────────
 
+def run_llm_training(model_name, num_iterations, steps_per_episode):
+    from cloud_arena.llm_training import train_llm
+    try:
+        all_rewards, full_log, graph_path, log_text = train_llm(
+            model_name=model_name,
+            num_iterations=int(num_iterations),
+            steps_per_episode=int(steps_per_episode),
+        )
+        delta = all_rewards[-1] - all_rewards[0]
+        summary = (
+            f"✅ LLM Training Complete\n"
+            f"Model: {model_name}\n"
+            f"Pre-training reward: {all_rewards[0]:+.3f}\n"
+            f"Post-training reward: {all_rewards[-1]:+.3f}\n"
+            f"Δ Change: {delta:+.3f}\n\n"
+            f"─── Full Log ───\n{log_text}"
+        )
+        return summary, graph_path
+    except Exception as e:
+        import traceback
+        return f"❌ Error: {e}\n{traceback.format_exc()}", None
+
+
+# ── Gradio UI ─────────────────────────────────────────────────────────────────
 
 with gr.Blocks(title="Cloud Arena RL") as demo:
-    gr.Markdown("# ☁️ Cloud Arena — Mathematical Model RL")
-    gr.Markdown("MaskablePPO training on a multi-objective cloud ops environment.")
+    gr.Markdown("# ☁️ Cloud Arena — RL Training Space")
+    gr.Markdown("Two separate RL systems: **Mathematical Model** (MaskablePPO) and **LLM Model** (LLaMA + LoRA)")
 
-    with gr.Tab("Train"):
+    with gr.Tab("🧮 Math RL"):
+        gr.Markdown("### Mathematical Model — MaskablePPO (MLP Neural Network)")
         ts_input = gr.Number(value=500000, label="Total Timesteps")
-        train_btn = gr.Button("🚀 Start Training", variant="primary")
-        train_output = gr.Textbox(label="Status", lines=6)
-        train_img = gr.Image(label="Dashboard")
-        train_btn.click(run_training, inputs=ts_input, outputs=[train_output, train_img])
+        train_btn = gr.Button("🚀 Start Math Training", variant="primary")
+        math_output = gr.Textbox(label="Status", lines=6)
+        math_img = gr.Image(label="Dashboard")
+        train_btn.click(run_math_training, inputs=ts_input, outputs=[math_output, math_img])
 
-    with gr.Tab("Evaluate"):
-        eval_btn = gr.Button("📊 Run Evaluation")
-        eval_output = gr.Textbox(label="Results", lines=8)
-        eval_btn.click(run_evaluation, outputs=eval_output)
+        gr.Markdown("---")
+        eval_btn = gr.Button("📊 Evaluate Math Model")
+        eval_output = gr.Textbox(label="Eval Results", lines=6)
+        eval_btn.click(run_math_evaluation, outputs=eval_output)
 
-    with gr.Tab("Boss Fights"):
-        boss_btn = gr.Button("⚔️ Run Boss Fights")
-        boss_output = gr.Textbox(label="Boss Scores", lines=8)
-        boss_btn.click(run_bosses, outputs=boss_output)
+    with gr.Tab("🧠 LLM RL"):
+        gr.Markdown("### LLM Model — Gemma 7B + REINFORCE + LoRA")
+        gr.Markdown("> ⚠️ Requires `HF_TOKEN` secret set in Space settings + accepted model license")
+        llm_model = gr.Textbox(value="google/gemma-7b-it", label="Model Name")
+        llm_iters = gr.Number(value=10, label="Training Iterations")
+        llm_steps = gr.Number(value=5, label="Steps per Episode")
+        llm_btn = gr.Button("🚀 Start LLM Training", variant="primary")
+        llm_output = gr.Textbox(label="Training Log", lines=15)
+        llm_img = gr.Image(label="Results")
+        llm_btn.click(run_llm_training, inputs=[llm_model, llm_iters, llm_steps],
+                      outputs=[llm_output, llm_img])
 
 if __name__ == "__main__":
     demo.launch(server_name="0.0.0.0", server_port=7860, theme=gr.themes.Base())

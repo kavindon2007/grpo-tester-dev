@@ -1,5 +1,4 @@
-# ── Mathematical Model RL Dependencies ONLY ──
-# DO NOT add transformers/peft/trl here — those belong to the LLM model
+# ── Mathematical Model RL ──────────────────────────────────
 gymnasium>=0.29.0
 stable-baselines3>=2.3.0
 sb3-contrib>=2.3.0
@@ -7,3 +6,10 @@ numpy>=1.24.0
 torch>=2.0.0
 matplotlib>=3.7.0
 gradio>=4.0.0
+
+# ── LLM Model RL (LLaMA 3.1 8B + LoRA) ───────────────────
+transformers>=4.40.0
+peft>=0.10.0
+accelerate>=0.30.0
+bitsandbytes>=0.43.0
+sentencepiece
