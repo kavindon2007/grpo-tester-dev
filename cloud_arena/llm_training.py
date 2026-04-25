@@ -183,7 +183,7 @@ def train_llm(model_name="meta-llama/Llama-3.1-8B",
     tokenizer = AutoTokenizer.from_pretrained(model_name, token=hf_token)
     model = AutoModelForCausalLM.from_pretrained(
         model_name, torch_dtype=torch.bfloat16, token=hf_token,
-        attn_implementation="flash_attention_2",
+        attn_implementation="sdpa",  # PyTorch built-in, no flash-attn package needed
     ).to(DEVICE)
 
     lora_config = LoraConfig(
