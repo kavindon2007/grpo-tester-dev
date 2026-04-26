@@ -148,5 +148,40 @@ with gr.Blocks(title="Cloud Arena RL") as demo:
             outputs=[llm_output, llm_img],
         )
 
+    with gr.Tab("📊 Live Monitor"):
+        gr.Markdown("### Real-time training dashboard")
+        gr.Markdown(
+            "The Streamlit dashboard reads `logs/training_stream.jsonl` written by the GRPO trainer. "
+            "Start training first, then open the monitor at **port 8501**."
+        )
+        log_status = gr.Textbox(label="Log file status", lines=4, interactive=False)
+        refresh_btn = gr.Button("Check log status")
+
+        def check_logs():
+            from pathlib import Path
+            import json
+            sf = Path("logs/training_stream.jsonl")
+            sj = Path("logs/training_session.json")
+            if not sf.exists():
+                return "No logs yet. Run training to generate logs/training_stream.jsonl"
+            lines = sf.read_text().strip().split("\n")
+            valid = sum(1 for l in lines if l.strip())
+            sess = json.loads(sj.read_text()) if sj.exists() else {}
+            return (
+                f"Stream: {valid} steps logged\n"
+                f"Episodes: {sess.get('total_episodes', 0)}\n"
+                f"Cascades: {sess.get('cascade_count', 0)}\n"
+                f"Anaphylaxis: {sess.get('anaphylaxis_count', 0)}"
+            )
+        refresh_btn.click(check_logs, outputs=log_status)
+
+        dpo_btn = gr.Button("Export DPO data now")
+        dpo_out = gr.Textbox(label="DPO export result", lines=3)
+        def export_dpo():
+            from cloud_arena.dpo_exporter import DPOExporter
+            exp = DPOExporter("dpo_data")
+            return str(exp.flush(prefix="manual_export"))
+        dpo_btn.click(export_dpo, outputs=dpo_out)
+
 if __name__ == "__main__":
     demo.launch(server_name="0.0.0.0", server_port=7860, theme=gr.themes.Base())

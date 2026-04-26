@@ -20,6 +20,7 @@ except Exception:  # pragma: no cover
 
 from cloud_arena.llm_environment import ACTION_SCHEMA, AWSCostEnv
 from cloud_arena.dpo_exporter import DPOExporter
+from cloud_arena.json_logger import JSONLogger
 from cloud_arena.visualization import generate_grpo_dashboard
 
 MODELS_TO_TEST = [
@@ -262,6 +263,8 @@ class GRPOTrainer:
     def __init__(self, llm: LLMInterface, env: AWSCostEnv, cfg: GRPOConfig):
         self.llm = llm
         self.env = env
+        self._json_logger = JSONLogger(log_dir="logs")
+        self.env.json_logger = self._json_logger
         self.immune_system = env.immune
         self.cfg = cfg
         self.replay_buffer: List[Dict[str, object]] = []
@@ -572,6 +575,23 @@ class GRPOTrainer:
             "vllm_batches": float(self.metrics["vllm_batches"]),
             "dpo_records": float(self.metrics["dpo_records"]),
         }
+
+        try:
+            ep_summary = {
+                "iteration": getattr(self, "_current_iter", 0),
+                "steps": step,
+                "total_reward": float(total_reward),
+                "vetoed": int(vetoed),
+                "cascades": int(self.env.cascade_count),
+                "anaphylaxis": int(self.env.immune.anaphylaxis_active),
+                "win": bool(self.env._terminal()[1]),  # pylint: disable=protected-access
+                "phase": int(self.env.phase),
+                "ema_win_rate": float(self.ema_win_rate),
+            }
+            self._json_logger.log_episode(ep_summary)
+        except Exception as e:
+            print(f"[GRPOTrainer] episode logging error: {e}")
+
         return total_reward, info, episode_buffer
 
     def evaluate_deterministic(self, n_eval: int = 10, seeds: Optional[List[int]] = None) -> Dict[str, float]:
@@ -632,6 +652,7 @@ class GRPOTrainer:
         stats_all: List[Dict[str, float]] = []
         logs: List[Dict[str, object]] = []
         for i in range(num_iterations):
+            self._current_iter = i
             temp = 1.0 if i < 100 else self.cfg.temperature
             r, stats, buffer = self.run_episode(temperature=temp)
             rewards.append(r)

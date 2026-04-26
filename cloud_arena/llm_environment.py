@@ -10,6 +10,8 @@ import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
 
+from cloud_arena.json_logger import JSONLogger
+
 WIN_COST_THR: List[float] = [1.00, 0.96, 0.92, 0.88, 0.84, 0.80]
 WIN_SEC_THR: List[float] = [0.58, 0.62, 0.66, 0.70, 0.74, 0.78]
 MAX_PHASE = 5
@@ -257,6 +259,7 @@ class AWSCostEnv:
         self.prev_progress = 0.0
         self.last_reward_components: Dict[str, float] = {"safety": 0.0, "env": 0.0, "terminal": 0.0}
         self.reset()
+        self.json_logger: JSONLogger | None = None
 
     def reset(self) -> Dict[str, object]:
         self.step_count = 0
@@ -555,6 +558,11 @@ class AWSCostEnv:
             self.veto_count += 1
             self.previous_veto_feedback = f"Previous action VETOED: {veto_reason}"
 
+        step_info = {}
+        step_info["last_action_type"] = action_type
+        step_info["last_resource_id"] = resource_id
+        step_info["last_vetoed"] = not valid
+
         self.action_history.append((self.step_count, action_type, resource_id, not valid))
         exec_reward = self.execute(action_type, target) if valid else 0.0
         for resource in self.resources:
@@ -572,6 +580,51 @@ class AWSCostEnv:
             core["terminal"] = float(np.clip(terminal, -20.0, 20.0))
             reward += core["terminal"]
         self.last_reward_components = core
+        if self.json_logger is not None:
+            self.json_logger.log_step({
+                "timestamp": __import__('datetime').datetime.now().isoformat(),
+                "episode_step": self.step_count,
+                "phase": self.phase,
+                "action": {
+                    "type": step_info.get("last_action_type", "NOOP"),
+                    "resource_id": step_info.get("last_resource_id", "res-1"),
+                    "vetoed": step_info.get("last_vetoed", False),
+                },
+                "rewards": self.last_reward_components,
+                "immune": {
+                    "activated": float(self.immune.immune_activated),
+                    "cascade_active": bool(self.immune.cascade_active),
+                    "cascade_severity": float(self.immune.cascade_severity),
+                    "anaphylaxis_active": bool(self.immune.anaphylaxis_active),
+                    "anaphylaxis_countdown": int(self.immune.anaphylaxis_countdown),
+                    "signatures": len(self.immune.signatures),
+                    "quorum_alerts": dict(self.immune.quorum_alerts),
+                },
+                "resources": [
+                    {
+                        "id": r.id,
+                        "category": r.category,
+                        "health": float(r.health),
+                        "cost_rate": float(r.cost_rate),
+                        "risk_score": float(r.risk_score),
+                        "criticality": float(r.criticality),
+                        "vulnerability": bool(r.vulnerability),
+                        "encryption": bool(r.encryption),
+                        "is_stopped": bool(r.is_stopped),
+                        "is_deleted": bool(r.is_deleted),
+                        "epigenetic_load": float(r.epigenetic_load),
+                        "fog_active": bool(r.fog_active),
+                    }
+                    for r in self.resources
+                ],
+                "metrics": {
+                    "cost_ratio": float(self._cost_ratio()),
+                    "security_score": float(self._security_score()),
+                    "cascade_count": int(self.cascade_count),
+                    "step_limit": int(45 + self.phase * 10),
+                },
+            })
+
         return {
             "observation": self._get_obs(),
             "state": self._state(),

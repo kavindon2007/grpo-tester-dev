@@ -89,3 +89,12 @@ The trainer retries invalid outputs and falls back to safe `NOOP` payloads.
 - Safety: veto/violation rates stay stable or improve.
 - Learning: post-training reward exceeds pre-training baseline for at least one backend.
 - Stability: no persistent parse failures or reward collapse.
+
+## Live Monitor
+
+After starting training, the Streamlit dashboard is available at port 8501.
+It reads `logs/training_stream.jsonl` updated every step by JSONLogger.
+
+To generate test data without training: `python generate_demo_data.py`
+
+Launch locally: `streamlit run dashboard/app.py`
