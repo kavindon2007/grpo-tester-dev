@@ -54,7 +54,17 @@ def run_math_evaluation():
 
 # ── LLM Model Training ───────────────────────────────────────────────────────
 
-def run_llm_training(model_name, num_iterations, steps_per_episode):
+def run_llm_training(
+    model_name,
+    num_iterations,
+    steps_per_episode,
+    group_size,
+    clip_epsilon,
+    kl_coef,
+    entropy_coef,
+    max_gen_tokens,
+    temperature,
+):
     from cloud_arena.llm_training import train_llm
     try:
         iters = int(num_iterations)
@@ -62,11 +72,18 @@ def run_llm_training(model_name, num_iterations, steps_per_episode):
             model_name=model_name,
             num_iterations=iters,
             steps_per_episode=int(steps_per_episode),
+            group_size=int(group_size),
+            clip_epsilon=float(clip_epsilon),
+            kl_coef=float(kl_coef),
+            entropy_coef=float(entropy_coef),
+            max_gen_tokens=int(max_gen_tokens),
+            temperature=float(temperature),
         )
         delta = all_rewards[-1] - all_rewards[0]
         summary = (
-            f"✅ LLM Training Complete\n"
+            f"✅ LLM GRPO Training Complete\n"
             f"Model: {model_name}\n"
+            f"Algorithm: Custom GRPO\n"
             f"Pre-training reward: {all_rewards[0]:+.3f}\n"
             f"Post-training reward: {all_rewards[-1]:+.3f}\n"
             f"Δ Change: {delta:+.3f}\n\n"
@@ -98,7 +115,7 @@ with gr.Blocks(title="Cloud Arena RL") as demo:
         eval_btn.click(run_math_evaluation, outputs=eval_output)
 
     with gr.Tab("🧠 LLM RL"):
-        gr.Markdown("### Multi-Model RL Benchmark — REINFORCE + LoRA")
+        gr.Markdown("### Multi-Model RL Benchmark — Custom GRPO + LoRA")
         gr.Markdown("> Comma-separate model names to benchmark multiple models sequentially")
         llm_model = gr.Textbox(
             value="unsloth/Qwen2.5-Math-7B-Instruct-bnb-4bit, unsloth/gemma-2b-it-bnb-4bit, unsloth/llama-3-8b-Instruct-bnb-4bit",
@@ -106,11 +123,30 @@ with gr.Blocks(title="Cloud Arena RL") as demo:
         )
         llm_iters = gr.Number(value=200, label="Training Iterations per Model")
         llm_steps = gr.Number(value=15, label="Steps per Episode")
+        grpo_group = gr.Number(value=4, label="GRPO Group Size (K)")
+        grpo_clip = gr.Number(value=0.2, label="GRPO Clip Epsilon")
+        grpo_kl = gr.Number(value=0.01, label="KL Coefficient")
+        grpo_entropy = gr.Number(value=0.001, label="Entropy Coefficient")
+        grpo_tokens = gr.Number(value=80, label="Max Generation Tokens")
+        grpo_temp = gr.Number(value=0.7, label="Sampling Temperature")
         llm_btn = gr.Button("🚀 Start LLM Training", variant="primary")
         llm_output = gr.Textbox(label="Training Log", lines=15)
         llm_img = gr.Image(label="Results")
-        llm_btn.click(run_llm_training, inputs=[llm_model, llm_iters, llm_steps],
-                      outputs=[llm_output, llm_img])
+        llm_btn.click(
+            run_llm_training,
+            inputs=[
+                llm_model,
+                llm_iters,
+                llm_steps,
+                grpo_group,
+                grpo_clip,
+                grpo_kl,
+                grpo_entropy,
+                grpo_tokens,
+                grpo_temp,
+            ],
+            outputs=[llm_output, llm_img],
+        )
 
 if __name__ == "__main__":
     demo.launch(server_name="0.0.0.0", server_port=7860, theme=gr.themes.Base())

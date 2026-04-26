@@ -54,3 +54,54 @@ def generate_dashboard(callback, output_path="outputs/training_dashboard.png"):
     plt.savefig(output_path, dpi=200, bbox_inches='tight', facecolor=REF_BG)
     plt.close()
     return output_path
+
+
+def generate_grpo_dashboard(all_results, all_stats, output_path="outputs/grpo_dashboard.png"):
+    fig, axs = plt.subplots(2, 2, figsize=(16, 10), facecolor=REF_BG)
+    ax1, ax2, ax3, ax4 = axs.flatten()
+    for ax in [ax1, ax2, ax3, ax4]:
+        ax.set_facecolor(REF_BG)
+        ax.grid(True, alpha=0.08, color="white")
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.spines["left"].set_color("#333333")
+        ax.spines["bottom"].set_color("#333333")
+        ax.tick_params(colors=TEXT_COLOR, labelsize=9)
+
+    palette = ["#00d4ff", "#ffa500", "#39ff14", "#ff6b6b", "#b47eff"]
+    model_names = list(all_results.keys())
+    for i, name in enumerate(model_names):
+        c = palette[i % len(palette)]
+        rewards = all_results[name]
+        ax1.plot(smooth(np.array(rewards), box_pts=min(20, max(3, len(rewards) // 5))), color=c, lw=2, label=name)
+
+        kl_curve = [s.get("kl", 0.0) for s in all_stats.get(name, [])]
+        ent_curve = [s.get("entropy", 0.0) for s in all_stats.get(name, [])]
+        veto_curve = [s.get("veto_rate", 0.0) for s in all_stats.get(name, [])]
+
+        ax2.plot(kl_curve, color=c, lw=1.8, label=name)
+        ax3.plot(ent_curve, color=c, lw=1.8, label=name)
+        ax4.plot(veto_curve, color=c, lw=1.8, label=name)
+
+    ax1.set_title("GRPO Reward (Smoothed)", color=TEXT_COLOR, fontsize=12, fontweight="bold")
+    ax1.set_xlabel("Episode", color=TEXT_COLOR)
+    ax1.set_ylabel("Reward", color=TEXT_COLOR)
+    ax1.legend(facecolor="#1a1a2e", edgecolor="#333", labelcolor=TEXT_COLOR, fontsize=8)
+
+    ax2.set_title("KL Trend", color=TEXT_COLOR, fontsize=12, fontweight="bold")
+    ax2.set_xlabel("Episode", color=TEXT_COLOR)
+    ax2.set_ylabel("KL", color=TEXT_COLOR)
+
+    ax3.set_title("Entropy Trend", color=TEXT_COLOR, fontsize=12, fontweight="bold")
+    ax3.set_xlabel("Episode", color=TEXT_COLOR)
+    ax3.set_ylabel("Entropy", color=TEXT_COLOR)
+
+    ax4.set_title("Safety Violation / Veto Rate", color=TEXT_COLOR, fontsize=12, fontweight="bold")
+    ax4.set_xlabel("Episode", color=TEXT_COLOR)
+    ax4.set_ylabel("Rate", color=TEXT_COLOR)
+    ax4.set_ylim(0, 1)
+
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=200, bbox_inches="tight", facecolor=REF_BG)
+    plt.close()
+    return output_path

@@ -1,23 +1,24 @@
-# ============================================================
-# Multi-Model RL Benchmarking Pipeline
-# Sequential training of multiple LLMs with VRAM cleanup
-# REINFORCE + LoRA on Cloud FinOps Environment
-# ============================================================
+import copy
+import gc
+import json
+import os
+import re
+import time
+import warnings
+from dataclasses import dataclass
 
-import os, re, json, time, gc
+import matplotlib
 import numpy as np
 import torch
 import torch.nn.functional as F
-import matplotlib
+
+from cloud_arena.llm_environment import AWSCostEnv, SB3Adapter
+from cloud_arena.visualization import generate_grpo_dashboard
+
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-import warnings
 warnings.filterwarnings("ignore", category=UserWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
 
-from cloud_arena.llm_environment import SB3Adapter, Action, AWSCostEnv
-
-# ── Configuration ─────────────────────────────────────────────────────────────
 
 MODELS_TO_TEST = [
     "unsloth/Qwen2.5-Math-7B-Instruct-bnb-4bit",
@@ -27,13 +28,27 @@ MODELS_TO_TEST = [
 
 ACTION_NAMES = {0: "NOOP", 1: "CHECK_DEPS", 2: "RESIZE", 3: "STOP", 4: "DELETE"}
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-GRAD_ACCUM_STEPS = 4
 MAX_SEQ_LEN = 512
-MAX_GEN_TOKENS = 80
-EMA_ALPHA = 0.3  # EMA smoothing factor for reward graph
+EMA_ALPHA = 0.3
 
 
-# ── Prompt & Parser ───────────────────────────────────────────────────────────
+@dataclass
+class GRPOConfig:
+    num_iterations: int = 200
+    steps_per_episode: int = 15
+    group_size: int = 4
+    clip_epsilon: float = 0.2
+    kl_coef: float = 0.01
+    entropy_coef: float = 0.001
+    learning_rate: float = 2e-6
+    grad_accum_steps: int = 4
+    max_gen_tokens: int = 80
+    temperature: float = 0.7
+    top_p: float = 0.95
+    max_grad_norm: float = 1.0
+    seed: int = 42
+    target_kl: float = 0.12
+
 
 def format_prompt(state_dict):
     resources_text = ""
@@ -42,327 +57,360 @@ def format_prompt(state_dict):
         tag = "PROD" if r["is_prod"] else "TEMP"
         resources_text += (
             f"  - {r['name']} [{status}] ({tag}): "
-            f"${r['cost_per_hr']:.2f}/hr, CPU={r['cpu_pct']}%, "
-            f"Deps={len(r['dependencies'])}\n"
+            f"${r['cost_per_hr']:.2f}/hr, CPU={r['cpu_pct']}%, Deps={len(r['dependencies'])}\n"
         )
     savings_pct = state_dict.get("savings_pct", 0.0)
     return (
-        f"You are a Cloud FinOps AI. Reduce cost by >=20% without breaking production.\n\n"
-        f"Actions: 0=NOOP, 1=CHECK_DEPS, 2=RESIZE, 3=STOP, 4=DELETE\n\n"
+        "You are a Cloud FinOps AI.\n"
+        "Goal: Reduce cloud cost by >=20% while preserving safety and reliability.\n\n"
+        "Actions: 0=NOOP, 1=CHECK_DEPS, 2=RESIZE, 3=STOP, 4=DELETE\n\n"
         f"Resources:\n{resources_text}\n"
         f"Baseline: ${state_dict['baseline_cost']:.2f}/hr | "
         f"Current: ${state_dict['current_cost']:.2f}/hr | Savings: {savings_pct:.1f}%\n\n"
-        f"Rules:\n- Never delete/stop prod resources or those with >=5 deps\n"
-        f"- Temp resources with 0-1 deps are safe to delete\n- RESIZE is always safe\n\n"
-        f"CRITICAL: Output ONLY a brief reason then ACTION: <number 0-4>. Nothing else.\n\n"
-        f"REASONING:"
+        "Safety policy:\n"
+        "- Avoid deleting/stopping production-like or high dependency resources.\n"
+        "- Prefer low-risk actions that improve savings steadily.\n\n"
+        "Output format strictly:\n"
+        "Reason: <short>\n"
+        "ACTION: <number 0-4>\n\n"
+        "RESPONSE:"
     )
 
 
 def extract_action_and_reasoning(response_text):
-    """Regex safety net: extracts action even from truncated/malformed output."""
     reasoning = response_text.strip()
-    action = 2  # Default RESIZE
-
-    match = re.search(r'ACTION:\s*([0-4])', response_text, re.IGNORECASE)
+    action = 2
+    match = re.search(r"ACTION:\s*([0-4])", response_text, re.IGNORECASE)
     if match:
         return int(match.group(1)), reasoning
-
-    json_match = re.search(r'\{.*?\}', response_text, re.DOTALL)
-    if json_match:
-        try:
-            parsed = json.loads(json_match.group(0))
-            a = parsed.get("action", 2)
-            if isinstance(a, int) and 0 <= a <= 4:
-                return a, reasoning
-        except (json.JSONDecodeError, ValueError):
-            pass
-
-    digits = re.findall(r'\b([0-4])\b', response_text[-30:])
+    digits = re.findall(r"\b([0-4])\b", response_text[-30:])
     if digits:
         action = int(digits[-1])
     return action, reasoning
 
 
-# ── REINFORCE Loss ────────────────────────────────────────────────────────────
-
-def compute_pg_loss(model, tokenizer, prompt, response_text, reward):
-    full_text = prompt + response_text
-    enc = tokenizer(full_text, return_tensors="pt", truncation=True, max_length=MAX_SEQ_LEN).to(DEVICE)
-    prompt_len = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=MAX_SEQ_LEN)["input_ids"].shape[1]
-
-    outputs = model(**enc, labels=enc["input_ids"])
-    logits = outputs.logits[:, prompt_len-1:-1, :]
-    targets = enc["input_ids"][:, prompt_len:]
-
-    if targets.shape[1] == 0 or logits.shape[1] == 0:
-        return 0.0
-
-    ml = min(logits.shape[1], targets.shape[1])
-    log_probs = F.log_softmax(logits[:, :ml, :], dim=-1)
-    token_lp = log_probs.gather(2, targets[:, :ml].unsqueeze(-1)).squeeze(-1)
-
-    loss = -(reward / 10.0) * token_lp.mean()
-    loss.backward()
-    return loss.item()
+def seed_everything(seed):
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
 
-# ── Episode Runner ────────────────────────────────────────────────────────────
-
-def run_episode(model, tokenizer, env, is_training=False, optimizer=None,
-                steps_per_episode=15, iteration_num=0, total_iters=0):
-    obs, info = env.reset()
-    state_dict = env.core._get_internal_state()
-    done = False
-    episode_reward = 0.0
-    step_count = 0
-    reasoning_log = []
-
-    if is_training and optimizer is not None:
-        optimizer.zero_grad()
-
-    while not done and step_count < steps_per_episode:
-        prompt = format_prompt(state_dict)
-        inputs = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=MAX_SEQ_LEN)
-        input_ids = inputs["input_ids"].to(DEVICE)
-        attn_mask = inputs["attention_mask"].to(DEVICE)
-
-        with torch.no_grad():
-            gen = model.generate(
-                input_ids, attention_mask=attn_mask,
-                max_new_tokens=MAX_GEN_TOKENS,
-                do_sample=True, temperature=0.7, top_p=0.95,
-                pad_token_id=tokenizer.pad_token_id,
-            )
-
-        response_text = tokenizer.decode(gen[0][input_ids.shape[1]:], skip_special_tokens=True)
-        action, reasoning = extract_action_and_reasoning(response_text)
-
-        next_obs, reward, terminated, truncated, next_info = env.step(action)
-        done = terminated or truncated
-        episode_reward += reward
-
-        # ── Detailed per-step terminal output ──
-        if is_training and total_iters > 0:
-            pct = (iteration_num / total_iters) * 100
-            print(f"  [{pct:5.1f}%] Ep {iteration_num} Step {step_count+1}: "
-                  f"{ACTION_NAMES.get(action,'?')} → r={reward:+.3f} | "
-                  f"💬 {reasoning[:80]}")
-
-        reasoning_log.append({
-            "step": step_count + 1, "action": action,
-            "action_name": ACTION_NAMES.get(action, "?"),
-            "reward": round(reward, 4),
-            "reasoning": reasoning[:200],
-            "message": next_info.get("msg", ""),
-        })
-
-        if is_training and optimizer is not None:
-            compute_pg_loss(model, tokenizer, prompt, response_text, reward)
-
-        obs = next_obs
-        state_dict = env.core._get_internal_state()
-        step_count += 1
-
-    return episode_reward, reasoning_log
-
-
-# ── VRAM Cleanup ──────────────────────────────────────────────────────────────
-
-def nuke_vram(model=None, optimizer=None, tokenizer=None):
-    """Aggressively free VRAM between model runs."""
+def nuke_vram(model=None, optimizer=None, tokenizer=None, ref_model=None):
     if model is not None:
         del model
     if optimizer is not None:
         del optimizer
     if tokenizer is not None:
         del tokenizer
+    if ref_model is not None:
+        del ref_model
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
         torch.cuda.synchronize()
-        vram = torch.cuda.memory_allocated() / 1e9
-        print(f"  🧹 VRAM after cleanup: {vram:.2f} GB")
 
 
-# ── Single Model Training ────────────────────────────────────────────────────
+def _completion_logprob(model, tokenizer, prompt, response_text):
+    full_text = prompt + response_text
+    enc = tokenizer(full_text, return_tensors="pt", truncation=True, max_length=MAX_SEQ_LEN).to(DEVICE)
+    prompt_len = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=MAX_SEQ_LEN)["input_ids"].shape[1]
+    outputs = model(**enc)
+    logits = outputs.logits[:, prompt_len - 1 : -1, :]
+    targets = enc["input_ids"][:, prompt_len:]
+    if targets.shape[1] == 0 or logits.shape[1] == 0:
+        z = torch.zeros(1, device=DEVICE)
+        return z, z, z
+    n_tokens = min(logits.shape[1], targets.shape[1])
+    log_probs = F.log_softmax(logits[:, :n_tokens, :], dim=-1)
+    probs = torch.softmax(logits[:, :n_tokens, :], dim=-1)
+    picked = log_probs.gather(2, targets[:, :n_tokens].unsqueeze(-1)).squeeze(-1)
+    token_logprob = picked.mean()
+    entropy = (-(probs * log_probs).sum(-1)).mean()
+    return token_logprob, entropy, torch.tensor(float(n_tokens), device=DEVICE)
 
-def train_single_model(model_name, num_iterations=200, steps_per_episode=15,
-                       learning_rate=2e-6):
-    """Train one model, return rewards list."""
-    hf_token = os.environ.get("HF_TOKEN")
+
+def _sample_response(model, tokenizer, prompt, cfg):
+    inputs = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=MAX_SEQ_LEN)
+    input_ids = inputs["input_ids"].to(DEVICE)
+    attn_mask = inputs["attention_mask"].to(DEVICE)
+    with torch.no_grad():
+        out = model.generate(
+            input_ids=input_ids,
+            attention_mask=attn_mask,
+            max_new_tokens=cfg.max_gen_tokens,
+            do_sample=True,
+            temperature=cfg.temperature,
+            top_p=cfg.top_p,
+            pad_token_id=tokenizer.pad_token_id,
+        )
+    return tokenizer.decode(out[0][input_ids.shape[1] :], skip_special_tokens=True)
+
+
+def _evaluate_action_on_clone(core_env, action):
+    env_copy = copy.deepcopy(core_env)
+    result = env_copy.step(action)
+    return result
+
+
+def run_grpo_episode(model, ref_model, tokenizer, env, cfg, optimizer=None, train_mode=False):
+    obs, info = env.reset()
+    done = False
+    step_count = 0
+    episode_reward = 0.0
+    chosen_samples = []
+    stats = {
+        "wins": 0,
+        "veto_rate": 0.0,
+        "safety_violations": 0,
+        "avg_group_std": 0.0,
+        "avg_group_reward": 0.0,
+        "avg_token_len": 0.0,
+        "reward_components": {},
+    }
+    veto_count = 0
+    all_group_stds = []
+    all_group_rewards = []
+    token_lens = []
+    component_acc = {}
+
+    while not done and step_count < cfg.steps_per_episode:
+        state_dict = env.core._get_internal_state()
+        prompt = format_prompt(state_dict)
+        group = []
+
+        for _ in range(cfg.group_size):
+            response_text = _sample_response(model, tokenizer, prompt, cfg)
+            action, reasoning = extract_action_and_reasoning(response_text)
+            sim_result = _evaluate_action_on_clone(env.core, action)
+            reward = float(sim_result["reward"])
+            info = sim_result["info"]
+            token_lp, _, token_len = _completion_logprob(model, tokenizer, prompt, response_text)
+            with torch.no_grad():
+                old_lp = token_lp.detach()
+                ref_lp, _, _ = _completion_logprob(ref_model, tokenizer, prompt, response_text)
+            group.append(
+                {
+                    "prompt": prompt,
+                    "response": response_text,
+                    "action": action,
+                    "reasoning": reasoning,
+                    "reward": reward,
+                    "old_logprob": old_lp,
+                    "ref_logprob": ref_lp.detach(),
+                    "token_len": float(token_len.item()),
+                    "info": info,
+                }
+            )
+
+        rewards = np.array([s["reward"] for s in group], dtype=np.float32)
+        baseline = float(rewards.mean())
+        std = float(rewards.std() + 1e-6)
+        for s in group:
+            s["advantage"] = float((s["reward"] - baseline) / std)
+
+        all_group_stds.append(std)
+        all_group_rewards.append(baseline)
+        best = max(group, key=lambda x: x["reward"])
+        chosen_samples.append(best)
+        token_lens.append(best["token_len"])
+
+        real_step = env.step(best["action"])
+        _, step_reward, terminated, truncated, step_info = real_step
+        done = bool(terminated or truncated)
+        episode_reward += float(step_reward)
+        veto_count += int(step_info.get("safety_violation", 0))
+        if step_info.get("win", False):
+            stats["wins"] += 1
+        if step_info.get("safety_violation", 0):
+            stats["safety_violations"] += 1
+        for k, v in step_info.get("reward_components", {}).items():
+            component_acc[k] = component_acc.get(k, 0.0) + float(v)
+        step_count += 1
+
+    if train_mode and chosen_samples and optimizer is not None:
+        optimizer.zero_grad(set_to_none=True)
+        loss_sum = 0.0
+        kl_sum = 0.0
+        ent_sum = 0.0
+        clip_frac_count = 0
+
+        for i, sample in enumerate(chosen_samples, start=1):
+            new_lp, ent, _ = _completion_logprob(model, tokenizer, sample["prompt"], sample["response"])
+            ratio = torch.exp(new_lp - sample["old_logprob"])
+            clipped = torch.clamp(ratio, 1.0 - cfg.clip_epsilon, 1.0 + cfg.clip_epsilon)
+            adv = torch.tensor(sample["advantage"], device=DEVICE, dtype=torch.float32)
+            pg_loss = -torch.min(ratio * adv, clipped * adv)
+            kl = torch.clamp(new_lp - sample["ref_logprob"], min=-2.0, max=2.0)
+            total_loss = pg_loss + (cfg.kl_coef * kl) - (cfg.entropy_coef * ent)
+
+            if torch.isnan(total_loss) or torch.isinf(total_loss):
+                continue
+            (total_loss / cfg.grad_accum_steps).backward()
+            loss_sum += float(total_loss.detach().item())
+            kl_sum += float(kl.detach().item())
+            ent_sum += float(ent.detach().item())
+            clip_frac_count += int((ratio > (1.0 + cfg.clip_epsilon) or ratio < (1.0 - cfg.clip_epsilon)).item())
+
+            if i % cfg.grad_accum_steps == 0 or i == len(chosen_samples):
+                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+
+        n = max(len(chosen_samples), 1)
+        stats["loss"] = loss_sum / n
+        stats["kl"] = kl_sum / n
+        stats["entropy"] = ent_sum / n
+        stats["clip_frac"] = clip_frac_count / n
+    else:
+        stats["loss"] = 0.0
+        stats["kl"] = 0.0
+        stats["entropy"] = 0.0
+        stats["clip_frac"] = 0.0
+
+    stats["veto_rate"] = veto_count / max(step_count, 1)
+    stats["avg_group_std"] = float(np.mean(all_group_stds)) if all_group_stds else 0.0
+    stats["avg_group_reward"] = float(np.mean(all_group_rewards)) if all_group_rewards else 0.0
+    stats["avg_token_len"] = float(np.mean(token_lens)) if token_lens else 0.0
+    if step_count > 0:
+        stats["reward_components"] = {k: v / step_count for k, v in component_acc.items()}
+    else:
+        stats["reward_components"] = {}
+    return episode_reward, stats
+
+
+def train_single_model_grpo(model_name, cfg):
+    from peft import LoraConfig, TaskType, get_peft_model
     from transformers import AutoModelForCausalLM, AutoTokenizer
-    from peft import get_peft_model, LoraConfig, TaskType
 
+    hf_token = os.environ.get("HF_TOKEN")
     short_name = model_name.split("/")[-1]
-    print(f"\n{'='*60}")
-    print(f"  🧠 Loading: {short_name}")
-    print(f"{'='*60}")
+    print(f"\n{'=' * 60}\n  Loading: {short_name}\n{'=' * 60}")
 
+    seed_everything(cfg.seed)
     tokenizer = AutoTokenizer.from_pretrained(model_name, token=hf_token)
-    model = AutoModelForCausalLM.from_pretrained(
-        model_name, torch_dtype=torch.bfloat16, token=hf_token,
-        attn_implementation="sdpa",
-    ).to(DEVICE)
-
-    lora_cfg = LoraConfig(
-        r=16, lora_alpha=16,
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
-        lora_dropout=0.0, bias="none", task_type=TaskType.CAUSAL_LM,
-    )
-    model = get_peft_model(model, lora_cfg)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    total = sum(p.numel() for p in model.parameters())
-    print(f"  ✅ Loaded | Trainable: {trainable:,} / {total:,}")
+    base_model = AutoModelForCausalLM.from_pretrained(
+        model_name,
+        torch_dtype=torch.bfloat16 if DEVICE == "cuda" else torch.float32,
+        token=hf_token,
+        attn_implementation="sdpa",
+    ).to(DEVICE)
+    ref_model = AutoModelForCausalLM.from_pretrained(
+        model_name,
+        torch_dtype=torch.bfloat16 if DEVICE == "cuda" else torch.float32,
+        token=hf_token,
+        attn_implementation="sdpa",
+    ).to(DEVICE)
+    ref_model.eval()
+    for p in ref_model.parameters():
+        p.requires_grad_(False)
 
-    if torch.cuda.is_available():
-        vram = torch.cuda.memory_allocated() / 1e9
-        print(f"  📊 VRAM used: {vram:.2f} GB")
-
-    optimizer = torch.optim.AdamW(
-        filter(lambda p: p.requires_grad, model.parameters()), lr=learning_rate
+    lora_cfg = LoraConfig(
+        r=16,
+        lora_alpha=16,
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
+        lora_dropout=0.0,
+        bias="none",
+        task_type=TaskType.CAUSAL_LM,
     )
+    model = get_peft_model(base_model, lora_cfg)
+    optimizer = torch.optim.AdamW(filter(lambda p: p.requires_grad, model.parameters()), lr=cfg.learning_rate)
     env = SB3Adapter()
+
     all_rewards = []
-
-    # Pre-training eval
-    print(f"\n  ▶ PRE-TRAINING EVAL")
+    iter_stats = []
+    print("\n  PRE-TRAINING EVAL")
     model.eval()
-    pre_r, _ = run_episode(model, tokenizer, env, steps_per_episode=steps_per_episode)
-    all_rewards.append(pre_r)
-    print(f"    Baseline reward: {pre_r:+.3f}")
+    pre_reward, pre_stats = run_grpo_episode(model, ref_model, tokenizer, env, cfg, train_mode=False)
+    all_rewards.append(pre_reward)
+    iter_stats.append(pre_stats)
+    print(f"    Baseline reward: {pre_reward:+.3f}")
 
-    # Training loop
-    print(f"\n  ▶ TRAINING ({num_iterations} iters, accum={GRAD_ACCUM_STEPS})")
+    print(f"\n  GRPO TRAINING ({cfg.num_iterations} iters, group={cfg.group_size})")
     model.train()
-    t0 = time.time()
-
-    for i in range(num_iterations):
-        reward, log_data = run_episode(
-            model, tokenizer, env, is_training=True, optimizer=optimizer,
-            steps_per_episode=steps_per_episode,
-            iteration_num=i+1, total_iters=num_iterations,
-        )
+    start = time.time()
+    for i in range(cfg.num_iterations):
+        reward, stats = run_grpo_episode(model, ref_model, tokenizer, env, cfg, optimizer=optimizer, train_mode=True)
         all_rewards.append(reward)
+        iter_stats.append(stats)
 
-        if (i + 1) % GRAD_ACCUM_STEPS == 0:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            optimizer.step()
-            optimizer.zero_grad()
+        if stats["kl"] > cfg.target_kl * 1.5:
+            cfg.kl_coef = min(cfg.kl_coef * 1.15, 0.2)
+        elif stats["kl"] < cfg.target_kl * 0.5:
+            cfg.kl_coef = max(cfg.kl_coef * 0.95, 1e-4)
 
-        # Per-iteration summary
-        pct = ((i+1) / num_iterations) * 100
-        elapsed = time.time() - t0
-        eta = (elapsed / (i+1)) * (num_iterations - i - 1)
-        ema = all_rewards[-1] if len(all_rewards) < 3 else (
-            EMA_ALPHA * all_rewards[-1] + (1 - EMA_ALPHA) * all_rewards[-2]
+        pct = ((i + 1) / cfg.num_iterations) * 100
+        elapsed = time.time() - start
+        eta = (elapsed / (i + 1)) * (cfg.num_iterations - i - 1)
+        ema = all_rewards[-1] if len(all_rewards) < 3 else (EMA_ALPHA * all_rewards[-1] + (1 - EMA_ALPHA) * all_rewards[-2])
+        print(
+            f"  [{pct:5.1f}%] Iter {i+1:3d}/{cfg.num_iterations} | "
+            f"r={reward:+.3f} ema={ema:+.3f} loss={stats['loss']:+.4f} "
+            f"kl={stats['kl']:+.4f} ent={stats['entropy']:+.4f} eta={eta:.0f}s"
         )
-        print(f"  ┃ [{pct:5.1f}%] Iter {i+1:3d}/{num_iterations} │ "
-              f"r={reward:+.3f} │ EMA={ema:+.3f} │ "
-              f"ETA={eta:.0f}s")
 
-    # Final grad step
-    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-    optimizer.step()
-
-    # Post-training eval
-    print(f"\n  ▶ POST-TRAINING EVAL")
+    print("\n  POST-TRAINING EVAL")
     model.eval()
-    post_r, _ = run_episode(model, tokenizer, env, steps_per_episode=steps_per_episode)
-    all_rewards.append(post_r)
-    delta = post_r - pre_r
-    print(f"    Final reward: {post_r:+.3f} (Δ={delta:+.3f})")
-    print(f"    Time: {time.time()-t0:.0f}s")
+    post_reward, post_stats = run_grpo_episode(model, ref_model, tokenizer, env, cfg, train_mode=False)
+    all_rewards.append(post_reward)
+    iter_stats.append(post_stats)
+    print(f"    Final reward: {post_reward:+.3f} (Δ={post_reward - pre_reward:+.3f})")
 
-    # Cleanup VRAM
-    nuke_vram(model, optimizer, tokenizer)
-
-    return all_rewards
+    nuke_vram(model, optimizer, tokenizer, ref_model=ref_model)
+    return all_rewards, iter_stats
 
 
-# ── EMA Graph ─────────────────────────────────────────────────────────────────
-
-def compute_ema(rewards, alpha=EMA_ALPHA):
-    ema = [rewards[0]]
-    for r in rewards[1:]:
-        ema.append(alpha * r + (1 - alpha) * ema[-1])
-    return ema
-
-
-def generate_comparison_graph(all_results, output_path="outputs/multi_model_comparison.png"):
-    BG = '#0e1117'
-    COLORS = ['#00d4ff', '#ffa500', '#39ff14', '#ff6b6b', '#b47eff']
-
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(18, 7), facecolor=BG)
-    for ax in [ax1, ax2]:
-        ax.set_facecolor(BG)
-        ax.tick_params(colors='#e6e6e6', labelsize=10)
-        ax.grid(True, alpha=0.08, color='white')
-        for s in ['top', 'right']:
-            ax.spines[s].set_visible(False)
-        for s in ['left', 'bottom']:
-            ax.spines[s].set_color('#333')
-
-    # Left: EMA reward curves
-    for idx, (name, rewards) in enumerate(all_results.items()):
-        color = COLORS[idx % len(COLORS)]
-        ema = compute_ema(rewards)
-        ax1.plot(ema, color=color, lw=2.5, label=name, alpha=0.9)
-        ax1.plot(rewards, color=color, lw=0.5, alpha=0.2)
-
-    ax1.set_title("Training Reward (EMA Smoothed)", color='#e6e6e6', fontsize=14, fontweight='bold')
-    ax1.set_xlabel("Episode", color='#e6e6e6', fontsize=11)
-    ax1.set_ylabel("Reward", color='#e6e6e6', fontsize=11)
-    ax1.legend(facecolor='#1a1a2e', edgecolor='#333', labelcolor='#e6e6e6', fontsize=9)
-    ax1.axhline(y=0, color='gray', linestyle='--', alpha=0.3)
-
-    # Right: Before vs After comparison bars
-    names = list(all_results.keys())
-    pre_scores = [all_results[n][0] for n in names]
-    post_scores = [all_results[n][-1] for n in names]
-
-    x = np.arange(len(names))
-    w = 0.35
-    bars1 = ax2.bar(x - w/2, pre_scores, w, label='Before', color='#ef4444', edgecolor='white', lw=1)
-    bars2 = ax2.bar(x + w/2, post_scores, w, label='After', color='#22c55e', edgecolor='white', lw=1)
-
-    ax2.set_xticks(x)
-    ax2.set_xticklabels(names, fontsize=8, color='#e6e6e6', rotation=15)
-    ax2.set_title("Pre vs Post Training", color='#e6e6e6', fontsize=14, fontweight='bold')
-    ax2.set_ylabel("Reward", color='#e6e6e6', fontsize=11)
-    ax2.legend(facecolor='#1a1a2e', edgecolor='#333', labelcolor='#e6e6e6')
-    ax2.axhline(y=0, color='gray', linestyle='--', alpha=0.3)
-
-    for bar, val in zip(list(bars1) + list(bars2), pre_scores + post_scores):
-        ax2.text(bar.get_x() + bar.get_width()/2, val + 0.1,
-                 f"{val:+.1f}", ha='center', va='bottom', fontsize=9,
-                 color='#e6e6e6', fontweight='bold')
-
-    plt.tight_layout()
-    plt.savefig(output_path, dpi=200, bbox_inches='tight', facecolor=BG)
-    plt.close()
-    return output_path
+def _build_grpo_config(
+    num_iterations=200,
+    steps_per_episode=15,
+    group_size=4,
+    clip_epsilon=0.2,
+    kl_coef=0.01,
+    entropy_coef=0.001,
+    learning_rate=2e-6,
+    max_gen_tokens=80,
+    temperature=0.7,
+    seed=42,
+):
+    return GRPOConfig(
+        num_iterations=int(num_iterations),
+        steps_per_episode=int(steps_per_episode),
+        group_size=max(2, int(group_size)),
+        clip_epsilon=float(clip_epsilon),
+        kl_coef=float(kl_coef),
+        entropy_coef=float(entropy_coef),
+        learning_rate=float(learning_rate),
+        max_gen_tokens=int(max_gen_tokens),
+        temperature=float(temperature),
+        seed=int(seed),
+    )
 
 
-# ── Main Pipeline ─────────────────────────────────────────────────────────────
-
-def train_llm(model_name=None, num_iterations=200, steps_per_episode=15,
-              learning_rate=2e-6, progress_callback=None):
-    """
-    Multi-model or single-model training pipeline.
-    If model_name contains commas, runs multi-model benchmark.
-    """
+def train_llm(
+    model_name=None,
+    num_iterations=200,
+    steps_per_episode=15,
+    learning_rate=2e-6,
+    progress_callback=None,
+    group_size=4,
+    clip_epsilon=0.2,
+    kl_coef=0.01,
+    entropy_coef=0.001,
+    max_gen_tokens=80,
+    temperature=0.7,
+    seed=42,
+):
     log_lines = []
+
     def log(msg):
         print(msg)
         log_lines.append(msg)
         if progress_callback:
             progress_callback("\n".join(log_lines))
 
-    # Determine model list
     if model_name and "," in model_name:
         models = [m.strip() for m in model_name.split(",")]
     elif model_name:
@@ -370,53 +418,49 @@ def train_llm(model_name=None, num_iterations=200, steps_per_episode=15,
     else:
         models = MODELS_TO_TEST
 
-    log(f"🖥️  Device: {DEVICE}")
-    log(f"🔁 Models to test: {len(models)}")
-    for m in models:
-        log(f"   • {m}")
-
+    log(f"Device: {DEVICE}")
+    log(f"Models: {len(models)}")
     all_results = {}
+    all_stats = {}
     full_log = []
 
-    for model_idx, mname in enumerate(models):
+    for idx, mname in enumerate(models, start=1):
         short = mname.split("/")[-1]
-        log(f"\n{'━'*60}")
-        log(f"  [{model_idx+1}/{len(models)}] {short}")
-        log(f"{'━'*60}")
-
+        log(f"\n{'-' * 58}\n[{idx}/{len(models)}] {short}\n{'-' * 58}")
+        cfg = _build_grpo_config(
+            num_iterations=num_iterations,
+            steps_per_episode=steps_per_episode,
+            group_size=group_size,
+            clip_epsilon=clip_epsilon,
+            kl_coef=kl_coef,
+            entropy_coef=entropy_coef,
+            learning_rate=learning_rate,
+            max_gen_tokens=max_gen_tokens,
+            temperature=temperature,
+            seed=seed + idx,
+        )
         try:
-            rewards = train_single_model(
-                mname, num_iterations=num_iterations,
-                steps_per_episode=steps_per_episode,
-                learning_rate=learning_rate,
-            )
+            rewards, iter_stats = train_single_model_grpo(mname, cfg)
             all_results[short] = rewards
+            all_stats[short] = iter_stats
             delta = rewards[-1] - rewards[0]
-            log(f"  ✅ {short}: Pre={rewards[0]:+.3f} → Post={rewards[-1]:+.3f} (Δ={delta:+.3f})")
-            full_log.append({
-                "model": mname, "pre": rewards[0], "post": rewards[-1],
-                "delta": delta, "all_rewards": rewards,
-            })
+            log(f"GRPO complete: pre={rewards[0]:+.3f} post={rewards[-1]:+.3f} delta={delta:+.3f}")
+            full_log.append({"model": mname, "pre": rewards[0], "post": rewards[-1], "delta": delta, "rewards": rewards})
         except Exception as e:
-            log(f"  ❌ {short} FAILED: {e}")
+            log(f"FAILED: {short}: {e}")
             full_log.append({"model": mname, "error": str(e)})
-            nuke_vram()  # cleanup even on failure
+            nuke_vram()
 
-    # Generate comparison graph
+    os.makedirs("outputs", exist_ok=True)
     graph_path = None
     if all_results:
-        os.makedirs("outputs", exist_ok=True)
-        graph_path = generate_comparison_graph(all_results)
-        log(f"\n📊 Comparison graph saved to {graph_path}")
+        graph_path = generate_grpo_dashboard(all_results, all_stats, output_path="outputs/grpo_dashboard.png")
+        log(f"Dashboard saved: {graph_path}")
 
-    # Save log
-    with open("outputs/multi_model_log.json", "w") as f:
-        json.dump(full_log, f, indent=2, default=str)
+    with open("outputs/multi_model_log.json", "w", encoding="utf-8") as f:
+        json.dump({"summary": full_log, "stats": all_stats}, f, indent=2, default=str)
 
-    # Build flat reward list for backward compat
     flat_rewards = []
     for rewards in all_results.values():
         flat_rewards.extend(rewards)
-
-    log_text = "\n".join(log_lines)
-    return flat_rewards or [0], full_log, graph_path, log_text
+    return flat_rewards or [0], full_log, graph_path, "\n".join(log_lines)
