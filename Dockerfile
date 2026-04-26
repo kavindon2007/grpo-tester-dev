@@ -27,14 +27,10 @@ COPY . .
 RUN mkdir -p /app/models /app/outputs /app/logs /app/eval_logs /tmp/matplotlib /tmp/hf_cache && \
     chmod -R 777 /app/models /app/outputs /app/logs /app/eval_logs /tmp/matplotlib /tmp/hf_cache /app
 
-RUN pip install --no-cache-dir flask==3.0.0
+RUN pip install --no-cache-dir uvicorn[standard]
 
 COPY dashboard/ ./dashboard/
 
-EXPOSE 7860 8501
+EXPOSE 7860
 
-RUN echo '#!/bin/bash\n\
-python dashboard/server.py &\n\
-python app.py' > /app/start.sh && chmod +x /app/start.sh
-
-CMD ["/app/start.sh"]
+CMD ["python", "app.py"]

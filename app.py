@@ -3,14 +3,82 @@ Cloud Arena — RL Training on HF Spaces
 Two SEPARATE models:
   1. Mathematical Model (MaskablePPO + MLP) — tab "Math RL"
   2. LLM Model (Unified GRPO stack with immune-aware cloud environment) — tab "LLM RL"
+  3. Live Monitor — BioEnv-style dashboard embedded via iframe
 """
 
+import json
 import os
+from pathlib import Path
+
 import gradio as gr
 import numpy as np
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse, JSONResponse
 
 os.makedirs("./models", exist_ok=True)
 os.makedirs("./outputs", exist_ok=True)
+os.makedirs("./logs", exist_ok=True)
+
+
+# ── Dashboard Data API ───────────────────────────────────────────────────────
+
+STREAM_FILE = Path("logs/training_stream.jsonl")
+SESSION_FILE = Path("logs/training_session.json")
+
+
+def _load_stream():
+    if not STREAM_FILE.exists():
+        return []
+    out = []
+    with open(STREAM_FILE, encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                try:
+                    out.append(json.loads(line))
+                except Exception:
+                    pass
+    return out
+
+
+def _load_session():
+    if not SESSION_FILE.exists():
+        return {"total_episodes": 0, "total_steps": 0, "cascade_count": 0, "anaphylaxis_count": 0}
+    return json.loads(SESSION_FILE.read_text(encoding="utf-8"))
+
+
+# ── FastAPI app with dashboard routes ────────────────────────────────────────
+
+fastapi_app = FastAPI()
+
+
+@fastapi_app.get("/api/latest")
+def api_latest():
+    stream = _load_stream()
+    return JSONResponse(stream[-1] if stream else None)
+
+
+@fastapi_app.get("/api/stream")
+def api_stream():
+    return JSONResponse(_load_stream())
+
+
+@fastapi_app.get("/api/session")
+def api_session():
+    return JSONResponse(_load_session())
+
+
+@fastapi_app.get("/api/recent/{n}")
+def api_recent(n: int):
+    stream = _load_stream()
+    return JSONResponse(stream[-n:] if stream else [])
+
+
+@fastapi_app.get("/monitor")
+def monitor_page():
+    html_path = Path("dashboard/templates/index.html")
+    if html_path.exists():
+        return HTMLResponse(html_path.read_text(encoding="utf-8"))
+    return HTMLResponse("<h2>Dashboard not found. Ensure dashboard/templates/index.html exists.</h2>")
 
 
 # ── Mathematical Model Training ──────────────────────────────────────────────
@@ -149,39 +217,45 @@ with gr.Blocks(title="Cloud Arena RL") as demo:
         )
 
     with gr.Tab("📊 Live Monitor"):
-        gr.Markdown("### Real-time training dashboard")
-        gr.Markdown(
-            "The Streamlit dashboard reads `logs/training_stream.jsonl` written by the GRPO trainer. "
-            "Start training first, then open the monitor at **port 8501**."
+        gr.HTML(
+            '<iframe src="/monitor" '
+            'style="width:100%;height:85vh;border:none;border-radius:8px;" '
+            'allow="fullscreen"></iframe>'
         )
-        log_status = gr.Textbox(label="Log file status", lines=4, interactive=False)
-        refresh_btn = gr.Button("Check log status")
 
-        def check_logs():
-            from pathlib import Path
-            import json
-            sf = Path("logs/training_stream.jsonl")
-            sj = Path("logs/training_session.json")
-            if not sf.exists():
-                return "No logs yet. Run training to generate logs/training_stream.jsonl"
-            lines = sf.read_text().strip().split("\n")
-            valid = sum(1 for l in lines if l.strip())
-            sess = json.loads(sj.read_text()) if sj.exists() else {}
-            return (
-                f"Stream: {valid} steps logged\n"
-                f"Episodes: {sess.get('total_episodes', 0)}\n"
-                f"Cascades: {sess.get('cascade_count', 0)}\n"
-                f"Anaphylaxis: {sess.get('anaphylaxis_count', 0)}"
-            )
-        refresh_btn.click(check_logs, outputs=log_status)
+        with gr.Accordion("Log Controls", open=False):
+            log_status = gr.Textbox(label="Log file status", lines=4, interactive=False)
+            refresh_btn = gr.Button("Check log status")
 
-        dpo_btn = gr.Button("Export DPO data now")
-        dpo_out = gr.Textbox(label="DPO export result", lines=3)
-        def export_dpo():
-            from cloud_arena.dpo_exporter import DPOExporter
-            exp = DPOExporter("dpo_data")
-            return str(exp.flush(prefix="manual_export"))
-        dpo_btn.click(export_dpo, outputs=dpo_out)
+            def check_logs():
+                sf = Path("logs/training_stream.jsonl")
+                sj = Path("logs/training_session.json")
+                if not sf.exists():
+                    return "No logs yet. Run training to generate logs/training_stream.jsonl"
+                lines = sf.read_text().strip().split("\n")
+                valid = sum(1 for l in lines if l.strip())
+                sess = json.loads(sj.read_text()) if sj.exists() else {}
+                return (
+                    f"Stream: {valid} steps logged\n"
+                    f"Episodes: {sess.get('total_episodes', 0)}\n"
+                    f"Cascades: {sess.get('cascade_count', 0)}\n"
+                    f"Anaphylaxis: {sess.get('anaphylaxis_count', 0)}"
+                )
+            refresh_btn.click(check_logs, outputs=log_status)
+
+            dpo_btn = gr.Button("Export DPO data now")
+            dpo_out = gr.Textbox(label="DPO export result", lines=3)
+            def export_dpo():
+                from cloud_arena.dpo_exporter import DPOExporter
+                exp = DPOExporter("dpo_data")
+                return str(exp.flush(prefix="manual_export"))
+            dpo_btn.click(export_dpo, outputs=dpo_out)
+
+
+# ── Mount Gradio on FastAPI ───────────────────────────────────────────────────
+
+app = gr.mount_gradio_app(fastapi_app, demo, path="/")
 
 if __name__ == "__main__":
-    demo.launch(server_name="0.0.0.0", server_port=7860, theme=gr.themes.Base())
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=7860)
