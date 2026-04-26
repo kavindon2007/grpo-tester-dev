@@ -36,13 +36,13 @@ EMA_ALPHA = 0.3
 class GRPOConfig:
     num_iterations: int = 200
     steps_per_episode: int = 15
-    group_size: int = 4
+    group_size: int = 8
     clip_epsilon: float = 0.2
     kl_coef: float = 0.01
     entropy_coef: float = 0.001
     learning_rate: float = 2e-6
-    grad_accum_steps: int = 4
-    max_gen_tokens: int = 80
+    grad_accum_steps: int = 2
+    max_gen_tokens: int = 60
     temperature: float = 0.7
     top_p: float = 0.95
     max_grad_norm: float = 1.0
@@ -158,7 +158,6 @@ def run_grpo_episode(model, ref_model, tokenizer, env, cfg, optimizer=None, trai
     done = False
     step_count = 0
     episode_reward = 0.0
-    chosen_samples = []
     stats = {
         "wins": 0,
         "veto_rate": 0.0,
@@ -173,6 +172,15 @@ def run_grpo_episode(model, ref_model, tokenizer, env, cfg, optimizer=None, trai
     all_group_rewards = []
     token_lens = []
     component_acc = {}
+    loss_sum = 0.0
+    kl_sum = 0.0
+    ent_sum = 0.0
+    clip_frac_count = 0
+    n_train_samples = 0
+    group_backward_count = 0
+
+    if train_mode and optimizer is not None:
+        optimizer.zero_grad(set_to_none=True)
 
     while not done and step_count < cfg.steps_per_episode:
         state_dict = env.core._get_internal_state()
@@ -211,9 +219,35 @@ def run_grpo_episode(model, ref_model, tokenizer, env, cfg, optimizer=None, trai
 
         all_group_stds.append(std)
         all_group_rewards.append(baseline)
+        token_lens.extend([s["token_len"] for s in group])
+
+        if train_mode and optimizer is not None:
+            for sample in group:
+                new_lp, ent, _ = _completion_logprob(model, tokenizer, sample["prompt"], sample["response"])
+                ratio = torch.exp(new_lp - sample["old_logprob"])
+                clipped = torch.clamp(ratio, 1.0 - cfg.clip_epsilon, 1.0 + cfg.clip_epsilon)
+                adv = torch.tensor(sample["advantage"], device=DEVICE, dtype=torch.float32)
+                pg_loss = -torch.min(ratio * adv, clipped * adv)
+                kl = torch.clamp(new_lp - sample["ref_logprob"], min=-2.0, max=2.0)
+                total_loss = pg_loss + (cfg.kl_coef * kl) - (cfg.entropy_coef * ent)
+                if torch.isnan(total_loss) or torch.isinf(total_loss):
+                    continue
+                (total_loss / cfg.grad_accum_steps).backward()
+                loss_sum += float(total_loss.detach().item())
+                kl_sum += float(kl.detach().item())
+                ent_sum += float(ent.detach().item())
+                clip_frac_count += int(
+                    (ratio > (1.0 + cfg.clip_epsilon) or ratio < (1.0 - cfg.clip_epsilon)).item()
+                )
+                n_train_samples += 1
+
+            group_backward_count += 1
+            if group_backward_count % cfg.grad_accum_steps == 0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+
         best = max(group, key=lambda x: x["reward"])
-        chosen_samples.append(best)
-        token_lens.append(best["token_len"])
 
         real_step = env.step(best["action"])
         _, step_reward, terminated, truncated, step_info = real_step
@@ -228,40 +262,16 @@ def run_grpo_episode(model, ref_model, tokenizer, env, cfg, optimizer=None, trai
             component_acc[k] = component_acc.get(k, 0.0) + float(v)
         step_count += 1
 
-    if train_mode and chosen_samples and optimizer is not None:
-        optimizer.zero_grad(set_to_none=True)
-        loss_sum = 0.0
-        kl_sum = 0.0
-        ent_sum = 0.0
-        clip_frac_count = 0
+    if train_mode and optimizer is not None and n_train_samples > 0:
+        if group_backward_count % cfg.grad_accum_steps != 0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
 
-        for i, sample in enumerate(chosen_samples, start=1):
-            new_lp, ent, _ = _completion_logprob(model, tokenizer, sample["prompt"], sample["response"])
-            ratio = torch.exp(new_lp - sample["old_logprob"])
-            clipped = torch.clamp(ratio, 1.0 - cfg.clip_epsilon, 1.0 + cfg.clip_epsilon)
-            adv = torch.tensor(sample["advantage"], device=DEVICE, dtype=torch.float32)
-            pg_loss = -torch.min(ratio * adv, clipped * adv)
-            kl = torch.clamp(new_lp - sample["ref_logprob"], min=-2.0, max=2.0)
-            total_loss = pg_loss + (cfg.kl_coef * kl) - (cfg.entropy_coef * ent)
-
-            if torch.isnan(total_loss) or torch.isinf(total_loss):
-                continue
-            (total_loss / cfg.grad_accum_steps).backward()
-            loss_sum += float(total_loss.detach().item())
-            kl_sum += float(kl.detach().item())
-            ent_sum += float(ent.detach().item())
-            clip_frac_count += int((ratio > (1.0 + cfg.clip_epsilon) or ratio < (1.0 - cfg.clip_epsilon)).item())
-
-            if i % cfg.grad_accum_steps == 0 or i == len(chosen_samples):
-                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
-                optimizer.step()
-                optimizer.zero_grad(set_to_none=True)
-
-        n = max(len(chosen_samples), 1)
-        stats["loss"] = loss_sum / n
-        stats["kl"] = kl_sum / n
-        stats["entropy"] = ent_sum / n
-        stats["clip_frac"] = clip_frac_count / n
+        stats["loss"] = loss_sum / n_train_samples
+        stats["kl"] = kl_sum / n_train_samples
+        stats["entropy"] = ent_sum / n_train_samples
+        stats["clip_frac"] = clip_frac_count / n_train_samples
     else:
         stats["loss"] = 0.0
         stats["kl"] = 0.0
@@ -366,12 +376,12 @@ def train_single_model_grpo(model_name, cfg):
 def _build_grpo_config(
     num_iterations=200,
     steps_per_episode=15,
-    group_size=4,
+    group_size=8,
     clip_epsilon=0.2,
     kl_coef=0.01,
     entropy_coef=0.001,
     learning_rate=2e-6,
-    max_gen_tokens=80,
+    max_gen_tokens=60,
     temperature=0.7,
     seed=42,
 ):
@@ -395,11 +405,11 @@ def train_llm(
     steps_per_episode=15,
     learning_rate=2e-6,
     progress_callback=None,
-    group_size=4,
+    group_size=8,
     clip_epsilon=0.2,
     kl_coef=0.01,
     entropy_coef=0.001,
-    max_gen_tokens=80,
+    max_gen_tokens=60,
     temperature=0.7,
     seed=42,
 ):
