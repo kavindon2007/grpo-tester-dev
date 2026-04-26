@@ -132,11 +132,8 @@ class LLMInterface:
                 self._vllm_error = exc
                 self.logger.warning("vLLM backend unavailable, falling back to stub generation: %s", exc)
 
-    def generate(self, prompt: str, temperature: float = 0.8, action_type: Optional[str] = None, resource_id: Optional[str] = None) -> str:
-        if self._vllm is not None and action_type is None and resource_id is None:
-            responses = self.generate_batch([prompt], temperature=temperature)
-            if responses:
-                return responses[0]
+    def _stub_response(self, prompt: str, action_type: Optional[str] = None, resource_id: Optional[str] = None) -> str:
+        """Deterministic fallback when vLLM is unavailable."""
         action = action_type or ("PATCH" if "vulnerability" in prompt.lower() else "ANALYZE")
         rid = resource_id or "res-1"
         self.tokens_used += max(1, len(prompt) // 4)
@@ -150,15 +147,38 @@ class LLMInterface:
             }
         )
 
+    def _disable_vllm(self, exc: Exception) -> None:
+        """Disable vLLM after a fatal error so training can continue with stubs."""
+        self.logger.warning("vLLM engine died, falling back to stub generation: %s", exc)
+        self._vllm = None
+        self._vllm_error = exc
+
+    def generate(self, prompt: str, temperature: float = 0.8, action_type: Optional[str] = None, resource_id: Optional[str] = None) -> str:
+        if self._vllm is not None and action_type is None and resource_id is None:
+            try:
+                responses = self.generate_batch([prompt], temperature=temperature)
+                if responses:
+                    return responses[0]
+            except Exception as exc:
+                self._disable_vllm(exc)
+        return self._stub_response(prompt, action_type, resource_id)
+
     async def batch_generate_async(self, prompts: List[str], temperature: float = 0.8) -> List[str]:
         if self._vllm is not None:
-            return await self._vllm.batch_generate(prompts, temperature=temperature)
-        return [self.generate(prompt, temperature=temperature) for prompt in prompts]
+            try:
+                return await self._vllm.batch_generate(prompts, temperature=temperature)
+            except Exception as exc:
+                self._disable_vllm(exc)
+        return [self._stub_response(p) for p in prompts]
 
     def generate_batch(self, prompts: List[str], temperature: float = 0.8) -> List[str]:
         if self._vllm is None:
-            return [self.generate(prompt, temperature=temperature) for prompt in prompts]
-        return self._run_async(self.batch_generate_async(prompts, temperature=temperature))
+            return [self._stub_response(p) for p in prompts]
+        try:
+            return self._run_async(self.batch_generate_async(prompts, temperature=temperature))
+        except Exception as exc:
+            self._disable_vllm(exc)
+            return [self._stub_response(p) for p in prompts]
 
     def parse_json_response(self, response: str) -> Optional[Dict[str, object]]:
         cleaned = response.strip().replace("```json", "").replace("```", "").strip()
