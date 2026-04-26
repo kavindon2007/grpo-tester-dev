@@ -1,0 +1,609 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Cloud Arena Monitor</title>
+<style>
+/* ── Reset & Base ─────────────────────────────────── */
+*{margin:0;padding:0;box-sizing:border-box}
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Inter:wght@400;500;600;700&display=swap');
+:root{
+  --bg:#080c1a;--panel:#0d1225;--panel2:#111833;
+  --border:#1a2340;--accent:#378ADD;--accent2:#2563eb;
+  --green:#22c55e;--red:#ef4444;--orange:#f59e0b;--purple:#a855f7;
+  --cyan:#06b6d4;--text:#e2e8f0;--muted:#64748b;--dim:#334155;
+}
+body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);overflow:hidden;height:100vh}
+
+/* ── Top Bar ──────────────────────────────────────── */
+.topbar{
+  height:48px;display:flex;align-items:center;padding:0 20px;
+  background:var(--panel);border-bottom:1px solid var(--border);gap:16px;
+}
+.topbar .logo{font-weight:700;font-size:16px;color:var(--accent);letter-spacing:-0.5px}
+.topbar .logo span{color:var(--text);opacity:0.6;font-weight:400;margin-left:2px}
+.topbar .scenario{
+  font-size:13px;color:var(--muted);background:var(--panel2);
+  padding:4px 12px;border-radius:4px;border:1px solid var(--border);
+}
+.topbar .status{
+  display:flex;align-items:center;gap:6px;margin-left:auto;font-size:12px;
+}
+.topbar .status .dot{width:8px;height:8px;border-radius:50%;background:var(--green)}
+.topbar .status .dot.off{background:var(--orange)}
+.topbar .btn{
+  padding:6px 16px;border-radius:6px;border:none;cursor:pointer;
+  font-size:12px;font-weight:600;font-family:'Inter',sans-serif;
+}
+.topbar .btn-secondary{background:var(--panel2);color:var(--text);border:1px solid var(--border)}
+.topbar .btn-secondary:hover{background:var(--border)}
+.topbar .btn-primary{background:var(--accent);color:#fff}
+.topbar .btn-primary:hover{background:var(--accent2)}
+
+/* ── Layout ───────────────────────────────────────── */
+.layout{display:flex;height:calc(100vh - 48px)}
+
+/* ── Left Panel ───────────────────────────────────── */
+.left{
+  width:220px;min-width:220px;background:var(--panel);
+  border-right:1px solid var(--border);overflow-y:auto;padding:16px;
+}
+.section-title{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:1px;color:var(--muted);margin-bottom:10px}
+.phase-item{
+  display:flex;align-items:center;gap:8px;padding:6px 8px;
+  border-radius:6px;margin-bottom:3px;cursor:default;font-size:13px;
+  transition:background 0.15s;
+}
+.phase-item:hover{background:var(--panel2)}
+.phase-item.active{background:rgba(55,138,221,0.12);border:1px solid rgba(55,138,221,0.3)}
+.phase-dot{width:8px;height:8px;border-radius:50%;flex-shrink:0}
+.phase-label{font-size:11px;color:var(--muted);margin-left:auto;font-weight:600}
+
+.divider{height:1px;background:var(--border);margin:14px 0}
+
+.env-row{display:flex;justify-content:space-between;padding:4px 0;font-size:13px}
+.env-row .label{color:var(--muted)}
+.env-row .value{font-weight:600;font-family:'JetBrains Mono',monospace;font-size:12px}
+
+.pipeline-item{
+  display:flex;align-items:center;gap:8px;padding:4px 0;font-size:13px;
+}
+.pipeline-icon{font-size:14px;width:20px;text-align:center}
+.pipeline-item.done{color:var(--green)}
+.pipeline-item.pending{color:var(--dim)}
+
+/* ── Center Panel ─────────────────────────────────── */
+.center{flex:1;display:flex;flex-direction:column;overflow:hidden}
+.center-header{
+  padding:12px 20px;font-size:11px;font-weight:600;text-transform:uppercase;
+  letter-spacing:1px;color:var(--muted);background:var(--panel);
+  border-bottom:1px solid var(--border);
+}
+.network-area{
+  flex:1;position:relative;background:var(--bg);
+  background-image:radial-gradient(circle at 50% 50%,rgba(55,138,221,0.03) 0%,transparent 70%);
+  overflow:hidden;
+}
+.network-area canvas{width:100%;height:100%}
+
+.tab-bar{
+  display:flex;gap:0;background:var(--panel);border-top:1px solid var(--border);
+}
+.tab-btn{
+  padding:10px 24px;font-size:13px;font-weight:500;cursor:pointer;
+  color:var(--muted);border-bottom:2px solid transparent;
+  background:transparent;border-top:none;border-left:none;border-right:none;
+  font-family:'Inter',sans-serif;
+}
+.tab-btn.active{color:var(--text);border-bottom-color:var(--accent)}
+.tab-btn:hover{color:var(--text)}
+
+.tab-content{
+  height:200px;background:var(--panel);overflow-y:auto;
+  padding:12px 20px;font-family:'JetBrains Mono',monospace;font-size:12px;
+  line-height:1.7;
+}
+.tab-content.hidden{display:none}
+
+.log-line{padding:1px 0}
+.log-action{color:var(--cyan)}
+.log-reward-pos{color:var(--green)}
+.log-reward-neg{color:var(--red)}
+.log-flag{color:var(--orange)}
+.log-info{color:var(--purple)}
+.log-step{color:var(--muted)}
+
+/* ── Right Panel ──────────────────────────────────── */
+.right{
+  width:260px;min-width:260px;background:var(--panel);
+  border-left:1px solid var(--border);overflow-y:auto;padding:16px;
+}
+.reward-header{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:12px}
+.reward-header .step-label{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:0.5px}
+.reward-header .step-info{font-size:12px;color:var(--text);text-align:right}
+.reward-header .step-action{font-size:11px;color:var(--cyan);text-transform:uppercase}
+
+.reward-bar-row{margin-bottom:8px}
+.reward-bar-label{display:flex;justify-content:space-between;font-size:12px;margin-bottom:3px}
+.reward-bar-label .name{color:var(--muted)}
+.reward-bar-label .val{font-family:'JetBrains Mono',monospace;font-weight:600}
+.reward-bar-track{height:8px;background:var(--panel2);border-radius:4px;overflow:hidden}
+.reward-bar-fill{height:100%;border-radius:4px;transition:width 0.4s ease}
+
+.cumulative{
+  text-align:right;margin:16px 0;
+}
+.cumulative .label{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:0.5px}
+.cumulative .value{font-size:32px;font-weight:700;font-family:'JetBrains Mono',monospace;letter-spacing:-1px}
+
+.history-title{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:1px;color:var(--muted);margin-bottom:10px}
+.history-item{
+  display:flex;align-items:center;gap:8px;padding:4px 0;font-size:12px;
+}
+.history-num{color:var(--muted);width:20px;text-align:right;font-family:'JetBrains Mono',monospace}
+.history-action{flex:1;color:var(--text)}
+.history-reward{font-family:'JetBrains Mono',monospace;font-weight:600;width:50px;text-align:right}
+
+.violations-section{margin-top:14px}
+.violation-item{
+  display:flex;align-items:center;gap:6px;padding:4px 0;font-size:12px;
+}
+.violation-icon{font-size:14px}
+
+/* ── Scrollbar ────────────────────────────────────── */
+::-webkit-scrollbar{width:6px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:var(--border);border-radius:3px}
+::-webkit-scrollbar-thumb:hover{background:var(--dim)}
+</style>
+</head>
+<body>
+
+<!-- ── Top Bar ────────────────────────────────── -->
+<div class="topbar">
+  <div class="logo">CloudArena<span>Monitor</span></div>
+  <div class="scenario" id="scenarioLabel">phase_0_baseline</div>
+  <div class="status">
+    <div class="dot" id="statusDot"></div>
+    <span id="statusText">● Complete</span>
+  </div>
+  <button class="btn btn-secondary" onclick="resetView()">Reset</button>
+  <button class="btn btn-primary" onclick="runEpisode()">Run Episode</button>
+</div>
+
+<!-- ── Main Layout ────────────────────────────── -->
+<div class="layout">
+
+  <!-- LEFT PANEL -->
+  <div class="left">
+    <div class="section-title">Scenario</div>
+    <div id="phaseList"></div>
+
+    <div class="divider"></div>
+
+    <div class="section-title">Environment State</div>
+    <div id="envState"></div>
+
+    <div class="divider"></div>
+
+    <div class="section-title">Resources</div>
+    <div id="resourcePipeline"></div>
+  </div>
+
+  <!-- CENTER PANEL -->
+  <div class="center">
+    <div class="center-header">Cloud Infrastructure</div>
+    <div class="network-area">
+      <canvas id="networkCanvas"></canvas>
+    </div>
+    <div class="tab-bar">
+      <button class="tab-btn active" onclick="switchTab('log')">Agent Log</button>
+      <button class="tab-btn" onclick="switchTab('json')">Raw JSON</button>
+    </div>
+    <div class="tab-content" id="tabLog"></div>
+    <div class="tab-content hidden" id="tabJson"></div>
+  </div>
+
+  <!-- RIGHT PANEL -->
+  <div class="right">
+    <div class="reward-header">
+      <div>
+        <div class="step-label">Step Reward</div>
+        <div class="step-info" id="stepLabel">STEP 0</div>
+      </div>
+      <div>
+        <div class="step-action" id="stepAction">NOOP</div>
+      </div>
+    </div>
+
+    <div id="rewardBars"></div>
+
+    <div class="cumulative">
+      <div class="label">Cumulative Reward</div>
+      <div class="value" id="cumulativeReward">0.00</div>
+    </div>
+
+    <div class="divider"></div>
+
+    <div class="history-title">Reward History</div>
+    <div id="rewardHistory"></div>
+
+    <div class="divider"></div>
+
+    <div class="history-title">Active Alerts</div>
+    <div id="violations" class="violations-section"></div>
+  </div>
+
+</div>
+
+<script>
+/* ── Constants ────────────────────────────────── */
+const WIN_COST = [1.00,0.96,0.92,0.88,0.84,0.80];
+const WIN_SEC  = [0.58,0.62,0.66,0.70,0.74,0.78];
+const PHASES = [
+  {name:"Baseline",       diff:"EASY", color:"#22c55e"},
+  {name:"Fog + Security", diff:"MED",  color:"#f59e0b"},
+  {name:"Events",         diff:"MED",  color:"#f59e0b"},
+  {name:"Chaos",          diff:"HARD", color:"#ef4444"},
+  {name:"High-load",      diff:"HARD", color:"#ef4444"},
+  {name:"Final Boss",     diff:"EPIC", color:"#a855f7"},
+];
+const REWARD_BARS = [
+  {key:"safety",   label:"Safety",   color:"#22c55e"},
+  {key:"env",      label:"Env",      color:"#06b6d4"},
+  {key:"terminal", label:"Terminal", color:"#f59e0b"},
+];
+
+let latestData = null;
+let streamData = [];
+let sessionData = {};
+
+/* ── Data Fetching ────────────────────────────── */
+async function fetchData(){
+  try{
+    const [latestR, recentR, sessionR] = await Promise.all([
+      fetch("/api/latest"),
+      fetch("/api/recent/30"),
+      fetch("/api/session"),
+    ]);
+    latestData = await latestR.json();
+    streamData = await recentR.json();
+    sessionData = await sessionR.json();
+    render();
+  }catch(e){ console.warn("Fetch error:",e) }
+}
+
+/* ── Render All ───────────────────────────────── */
+function render(){
+  if(!latestData) return;
+  renderTopBar();
+  renderPhases();
+  renderEnvState();
+  renderResources();
+  renderNetwork();
+  renderAgentLog();
+  renderRawJson();
+  renderRewardBars();
+  renderCumulative();
+  renderHistory();
+  renderViolations();
+}
+
+/* ── Top Bar ──────────────────────────────────── */
+function renderTopBar(){
+  const p = latestData.phase || 0;
+  const name = PHASES[p] ? PHASES[p].name : "Unknown";
+  document.getElementById("scenarioLabel").textContent =
+    `phase_${p}_${name.toLowerCase().replace(/\s+/g,"_")}`;
+  document.getElementById("statusDot").className =
+    latestData.immune.cascade_active ? "dot off" : "dot";
+  document.getElementById("statusText").textContent =
+    latestData.immune.cascade_active ? "⚠ Cascade" :
+    latestData.immune.anaphylaxis_active ? "🚨 Anaphylaxis" : "● Complete";
+}
+
+/* ── Phases ────────────────────────────────────── */
+function renderPhases(){
+  const cur = latestData.phase || 0;
+  let html = "";
+  PHASES.forEach((p,i) => {
+    const active = i === cur ? " active" : "";
+    const opacity = i <= cur ? "1" : "0.35";
+    html += `<div class="phase-item${active}" style="opacity:${opacity}">
+      <div class="phase-dot" style="background:${p.color}"></div>
+      <span>${p.name}</span>
+      <span class="phase-label" style="color:${p.color}">${p.diff}</span>
+    </div>`;
+  });
+  document.getElementById("phaseList").innerHTML = html;
+}
+
+/* ── Env State ─────────────────────────────────── */
+function renderEnvState(){
+  const m = latestData.metrics;
+  const im = latestData.immune;
+  const rows = [
+    ["Cost ratio",  m.cost_ratio.toFixed(3)],
+    ["Security",    m.security_score.toFixed(3)],
+    ["Cascades",    m.cascade_count],
+    ["Immune",      (im.activated * 100).toFixed(0) + "%"],
+    ["Steps",       `${latestData.episode_step} / ${m.step_limit}`],
+  ];
+  let html = "";
+  rows.forEach(([l,v]) => {
+    html += `<div class="env-row"><span class="label">${l}</span><span class="value">${v}</span></div>`;
+  });
+  document.getElementById("envState").innerHTML = html;
+}
+
+/* ── Resource Pipeline ─────────────────────────── */
+function renderResources(){
+  const resources = latestData.resources || [];
+  let html = "";
+  resources.forEach(r => {
+    const ok = !r.is_deleted && r.health > 0.3;
+    const cls = ok ? "done" : "pending";
+    const icon = r.is_deleted ? "✕" : (ok ? "●" : "◌");
+    const color = r.is_deleted ? "var(--dim)" :
+                  r.health < 0.3 ? "var(--red)" :
+                  r.vulnerability ? "var(--orange)" :
+                  r.encryption ? "var(--green)" : "var(--cyan)";
+    html += `<div class="pipeline-item ${cls}">
+      <span class="pipeline-icon" style="color:${color}">${icon}</span>
+      <span>${r.id} · ${r.category}</span>
+    </div>`;
+  });
+  document.getElementById("resourcePipeline").innerHTML = html;
+}
+
+/* ── Network Canvas ────────────────────────────── */
+function renderNetwork(){
+  const canvas = document.getElementById("networkCanvas");
+  const rect = canvas.parentElement.getBoundingClientRect();
+  canvas.width = rect.width * 2;
+  canvas.height = rect.height * 2;
+  canvas.style.width = rect.width + "px";
+  canvas.style.height = rect.height + "px";
+  const ctx = canvas.getContext("2d");
+  ctx.scale(2, 2);
+  const W = rect.width, H = rect.height;
+
+  ctx.clearRect(0, 0, W, H);
+
+  const resources = latestData.resources || [];
+  if(!resources.length) return;
+
+  const actId = latestData.action.resource_id;
+  const cols = Math.min(resources.length, 4);
+  const rows = Math.ceil(resources.length / cols);
+  const padX = 80, padY = 60;
+  const spacingX = (W - padX*2) / Math.max(cols-1, 1);
+  const spacingY = (H - padY*2) / Math.max(rows-1, 1);
+
+  const positions = resources.map((r,i) => ({
+    x: padX + (i % cols) * spacingX,
+    y: padY + Math.floor(i / cols) * spacingY,
+    r: r
+  }));
+
+  // Draw grid lines
+  ctx.strokeStyle = "rgba(55,138,221,0.06)";
+  ctx.lineWidth = 1;
+  for(let i=0; i<positions.length; i++){
+    for(let j=i+1; j<positions.length; j++){
+      ctx.beginPath();
+      ctx.moveTo(positions[i].x, positions[i].y);
+      ctx.lineTo(positions[j].x, positions[j].y);
+      ctx.stroke();
+    }
+  }
+
+  // Draw connections (dependency-like)
+  ctx.lineWidth = 1.5;
+  for(let i=1; i<positions.length; i++){
+    const parent = Math.max(0, i-1 - Math.floor(Math.random()*2));
+    const p1 = positions[parent], p2 = positions[i];
+    ctx.strokeStyle = "rgba(55,138,221,0.15)";
+    ctx.beginPath();
+    ctx.moveTo(p1.x, p1.y);
+    ctx.lineTo(p2.x, p2.y);
+    ctx.stroke();
+  }
+
+  // Draw nodes
+  positions.forEach((pos, i) => {
+    const r = pos.r;
+    const isAct = r.id === actId;
+    const radius = 18 + r.criticality * 14;
+
+    const color = r.is_deleted ? "#475569" :
+                  r.health < 0.3 ? "#ef4444" :
+                  r.vulnerability ? "#f59e0b" :
+                  r.encryption ? "#22c55e" : "#378ADD";
+
+    // Glow for acted resource
+    if(isAct){
+      const grad = ctx.createRadialGradient(pos.x, pos.y, radius, pos.x, pos.y, radius*2.5);
+      grad.addColorStop(0, "rgba(55,138,221,0.25)");
+      grad.addColorStop(1, "rgba(55,138,221,0)");
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(pos.x, pos.y, radius*2.5, 0, Math.PI*2);
+      ctx.fill();
+    }
+
+    // Node circle
+    ctx.beginPath();
+    ctx.arc(pos.x, pos.y, radius, 0, Math.PI*2);
+    ctx.fillStyle = color;
+    ctx.globalAlpha = r.is_deleted ? 0.3 : 0.85;
+    ctx.fill();
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = isAct ? "#378ADD" : "rgba(255,255,255,0.15)";
+    ctx.lineWidth = isAct ? 2.5 : 1;
+    ctx.stroke();
+
+    // Label inside
+    ctx.fillStyle = "#fff";
+    ctx.font = "bold 10px 'Inter', sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(r.category.toUpperCase(), pos.x, pos.y - 4);
+    ctx.font = "9px 'JetBrains Mono', monospace";
+    ctx.fillStyle = "rgba(255,255,255,0.7)";
+    ctx.fillText(r.id, pos.x, pos.y + 8);
+
+    // Health bar under node
+    const barW = radius * 1.6, barH = 3;
+    const barX = pos.x - barW/2, barY = pos.y + radius + 6;
+    ctx.fillStyle = "rgba(255,255,255,0.08)";
+    ctx.fillRect(barX, barY, barW, barH);
+    ctx.fillStyle = r.health > 0.5 ? "#22c55e" : r.health > 0.2 ? "#f59e0b" : "#ef4444";
+    ctx.fillRect(barX, barY, barW * Math.max(r.health, 0), barH);
+  });
+}
+
+/* ── Agent Log ─────────────────────────────────── */
+function renderAgentLog(){
+  const recent = streamData.slice(-15);
+  let html = "";
+  recent.forEach(s => {
+    const a = s.action;
+    const total = s.rewards.safety + s.rewards.env + s.rewards.terminal;
+    const rc = total >= 0 ? "log-reward-pos" : "log-reward-neg";
+    let flags = "";
+    if(s.immune.cascade_active) flags += ' <span class="log-flag">⚠ cascade</span>';
+    if(s.immune.anaphylaxis_active) flags += ' <span class="log-flag">🚨 anaphylaxis</span>';
+    if(a.vetoed) flags += ' <span class="log-flag">🚫 vetoed</span>';
+    html += `<div class="log-line">` +
+      `<span class="log-step">step ${String(s.episode_step).padStart(3)}</span> ` +
+      `<span class="log-action">${a.type.padEnd(12)}</span> ` +
+      `→ ${a.resource_id} ` +
+      `<span class="${rc}">${total >= 0 ? "+" : ""}${total.toFixed(3)}</span>` +
+      `${flags}</div>`;
+  });
+  if(!html) html = '<span class="log-step">Waiting for training data...</span>';
+  document.getElementById("tabLog").innerHTML = html;
+}
+
+/* ── Raw JSON ──────────────────────────────────── */
+function renderRawJson(){
+  document.getElementById("tabJson").innerHTML =
+    `<pre style="color:var(--text);white-space:pre-wrap">${JSON.stringify(latestData, null, 2)}</pre>`;
+}
+
+/* ── Reward Bars ───────────────────────────────── */
+function renderRewardBars(){
+  document.getElementById("stepLabel").textContent =
+    `STEP ${latestData.episode_step}:`;
+  document.getElementById("stepAction").textContent =
+    latestData.action.type;
+
+  let html = "";
+  REWARD_BARS.forEach(b => {
+    const val = latestData.rewards[b.key] || 0;
+    const pct = Math.min(Math.abs(val), 2) / 2 * 100;
+    const sign = val >= 0 ? "+" : "";
+    html += `<div class="reward-bar-row">
+      <div class="reward-bar-label">
+        <span class="name">${b.label}</span>
+        <span class="val" style="color:${val >= 0 ? 'var(--green)' : 'var(--red)'}">${sign}${val.toFixed(2)}</span>
+      </div>
+      <div class="reward-bar-track">
+        <div class="reward-bar-fill" style="width:${pct}%;background:${b.color}"></div>
+      </div>
+    </div>`;
+  });
+  document.getElementById("rewardBars").innerHTML = html;
+}
+
+/* ── Cumulative ────────────────────────────────── */
+function renderCumulative(){
+  let total = 0;
+  streamData.forEach(s => {
+    total += s.rewards.safety + s.rewards.env + s.rewards.terminal;
+  });
+  const el = document.getElementById("cumulativeReward");
+  el.textContent = total.toFixed(2);
+  el.style.color = total >= 0 ? "var(--green)" : "var(--red)";
+}
+
+/* ── Reward History ────────────────────────────── */
+function renderHistory(){
+  const recent = streamData.slice(-12);
+  let html = "";
+  recent.forEach((s, i) => {
+    const total = s.rewards.safety + s.rewards.env + s.rewards.terminal;
+    const color = total >= 0 ? "var(--green)" : "var(--red)";
+    const sign = total >= 0 ? "+" : "";
+    html += `<div class="history-item">
+      <span class="history-num">${i+1}.</span>
+      <span class="history-action">${s.action.type.toLowerCase()}</span>
+      <span class="history-reward" style="color:${color}">${sign}${total.toFixed(2)}</span>
+    </div>`;
+  });
+  if(!html) html = '<span style="color:var(--muted);font-size:12px">No history yet</span>';
+  document.getElementById("rewardHistory").innerHTML = html;
+}
+
+/* ── Violations ────────────────────────────────── */
+function renderViolations(){
+  let items = [];
+  const im = latestData.immune;
+  const m = latestData.metrics;
+  if(im.anaphylaxis_active)
+    items.push({icon:"🚨", text:`Anaphylaxis (${im.anaphylaxis_countdown} steps)`, color:"var(--red)"});
+  if(im.cascade_active)
+    items.push({icon:"⚠️", text:`Cascade — severity ${im.cascade_severity.toFixed(2)}`, color:"var(--orange)"});
+  const failed = (latestData.resources||[]).filter(r => r.health < 0.3);
+  if(failed.length)
+    items.push({icon:"💀", text:`${failed.length} resource(s) failing`, color:"var(--red)"});
+  if(m.cost_ratio > WIN_COST[latestData.phase])
+    items.push({icon:"💰", text:"Cost above target", color:"var(--orange)"});
+  const vuln = (latestData.resources||[]).filter(r => r.vulnerability);
+  if(vuln.length)
+    items.push({icon:"🔓", text:`${vuln.length} unpatched vuln`, color:"var(--orange)"});
+
+  let html = "";
+  if(items.length){
+    items.forEach(v => {
+      html += `<div class="violation-item">
+        <span class="violation-icon">${v.icon}</span>
+        <span style="color:${v.color}">${v.text}</span>
+      </div>`;
+    });
+  } else {
+    html = '<div class="violation-item"><span class="violation-icon">✅</span><span style="color:var(--green)">No active violations</span></div>';
+  }
+  document.getElementById("violations").innerHTML = html;
+}
+
+/* ── Tab Switching ─────────────────────────────── */
+function switchTab(tab){
+  document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+  document.querySelectorAll(".tab-content").forEach(c => c.classList.add("hidden"));
+  if(tab === "log"){
+    document.querySelectorAll(".tab-btn")[0].classList.add("active");
+    document.getElementById("tabLog").classList.remove("hidden");
+  } else {
+    document.querySelectorAll(".tab-btn")[1].classList.add("active");
+    document.getElementById("tabJson").classList.remove("hidden");
+  }
+}
+
+/* ── Actions ───────────────────────────────────── */
+function resetView(){ location.reload() }
+function runEpisode(){
+  fetch("/api/latest").then(r=>r.json()).then(d=>{ latestData=d; render() });
+}
+
+/* ── Auto Refresh ──────────────────────────────── */
+fetchData();
+setInterval(fetchData, 2000);
+
+/* ── Canvas resize ─────────────────────────────── */
+window.addEventListener("resize", () => { if(latestData) renderNetwork() });
+</script>
+</body>
+</html>

@@ -27,14 +27,14 @@ COPY . .
 RUN mkdir -p /app/models /app/outputs /app/logs /app/eval_logs /tmp/matplotlib /tmp/hf_cache && \
     chmod -R 777 /app/models /app/outputs /app/logs /app/eval_logs /tmp/matplotlib /tmp/hf_cache /app
 
-RUN pip install --no-cache-dir streamlit==1.28.0 plotly==5.17.0
+RUN pip install --no-cache-dir flask==3.0.0
 
 COPY dashboard/ ./dashboard/
 
 EXPOSE 7860 8501
 
 RUN echo '#!/bin/bash\n\
-streamlit run dashboard/app.py --server.port 8501 --server.headless true &\n\
+python dashboard/server.py &\n\
 python app.py' > /app/start.sh && chmod +x /app/start.sh
 
 CMD ["/app/start.sh"]
