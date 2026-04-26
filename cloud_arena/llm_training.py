@@ -227,6 +227,8 @@ class LLMInterface:
             backend, resolved = model_name.split(":", 1)
             if backend in {"openai", "anthropic", "local", "vllm"}:
                 return backend, resolved or "dummy"
+        if "/" in model_name:
+            return "vllm", model_name
         return "local", model_name
 
     @staticmethod

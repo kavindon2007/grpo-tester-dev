@@ -14,6 +14,9 @@ WIN_COST_THR: List[float] = [1.00, 0.96, 0.92, 0.88, 0.84, 0.80]
 WIN_SEC_THR: List[float] = [0.58, 0.62, 0.66, 0.70, 0.74, 0.78]
 MAX_PHASE = 5
 MIN_PHASE = 0
+MAX_RESOURCES = 10
+RESOURCE_OBS_DIM = 12
+GLOBAL_OBS_DIM = 4
 
 ACTION_SCHEMA: Dict[str, Dict[str, object]] = {
     "NOOP": {"cost": 0.0, "description": "Wait and observe"},
@@ -261,7 +264,8 @@ class AWSCostEnv:
         self.cascade_count = 0
         self.action_history.clear()
         self.previous_veto_feedback = ""
-        self.resources = [self._make_resource(i) for i in range(4 + int((self.phase / MAX_PHASE) * 6))]
+        resource_count = min(MAX_RESOURCES, 4 + int((self.phase / MAX_PHASE) * 6))
+        self.resources = [self._make_resource(i) for i in range(resource_count)]
         self._assign_dependencies()
         self.initial_cost = self._current_cost()
         self.prev_progress = 0.0
@@ -491,6 +495,9 @@ class AWSCostEnv:
                     r.epigenetic_load,
                 ]
             )
+        missing_resources = max(0, MAX_RESOURCES - len(self.resources))
+        if missing_resources:
+            rows.extend([0.0] * (missing_resources * RESOURCE_OBS_DIM))
         rows.extend([self._cost_ratio(), self._security_score(), self.immune.immune_activated, float(self.immune.cascade_active)])
         return np.asarray(rows, dtype=np.float32)
 
@@ -616,5 +623,4 @@ class SB3Adapter(gym.Env):
         terminated = result["done"] and result["info"].get("win", False)
         truncated = result["done"] and not result["info"].get("win", False)
         return result["observation"], result["reward"], terminated, truncated, result["info"]
-
 
