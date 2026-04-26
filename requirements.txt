@@ -17,5 +17,8 @@ sentencepiece>=0.1.99
 openai>=1.40.0
 anthropic>=0.34.0
 
+# Optional high-throughput local backend
+# Install `vllm` only on compatible GPU images.
+
 # Optional local quantization path
 bitsandbytes>=0.43.0

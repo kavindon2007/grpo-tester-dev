@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
+import hashlib
 import json
+import logging
 import os
 import random
+import threading
 import time
 from typing import Dict, List, Optional, Tuple
 
@@ -15,6 +19,7 @@ except Exception:  # pragma: no cover
     torch = None  # type: ignore[assignment]
 
 from cloud_arena.llm_environment import ACTION_SCHEMA, AWSCostEnv
+from cloud_arena.dpo_exporter import DPOExporter
 from cloud_arena.visualization import generate_grpo_dashboard
 
 MODELS_TO_TEST = [
@@ -40,6 +45,9 @@ class GRPOConfig:
     replay_quantile: float = 0.70
     promotion_min_veto: float = 0.25
     promotion_min_cascade: float = 0.35
+    dpo_export_enabled: bool = False
+    dpo_export_dir: str = "dpo_data"
+    vllm_tensor_parallel_size: int = 1
 
 
 class RunningNorm:
@@ -83,19 +91,51 @@ class TinyPolicy(torch.nn.Module if torch is not None else object):
 class LLMInterface:
     REQUIRED_FIELDS = {"action_type", "resource_id", "reasoning"}
 
-    def __init__(self, model_name: str, seed: int = 42, policy_model: Optional[TinyPolicy] = None, device: str = "cpu"):
+    def __init__(
+        self,
+        model_name: str,
+        seed: int = 42,
+        policy_model: Optional[TinyPolicy] = None,
+        device: str = "cpu",
+        *,
+        max_tokens: int = 128,
+        tensor_parallel_size: int = 1,
+    ):
         self.model_name = model_name
         self.seed = seed
         self.rng = random.Random(seed)
         self.device = device
+        self.max_tokens = max_tokens
+        self.tensor_parallel_size = max(1, int(tensor_parallel_size))
+        self.logger = logging.getLogger("LLMInterface")
         self.cache_hits = 0
         self.cache_misses = 0
         self.cached_prefix = ""
         self.token_budget_limit = 120_000
         self.tokens_used = 0
         self.policy_model = policy_model
+        self.backend, self.resolved_model_name = self._parse_model_name(model_name)
+        self._vllm = None
+        self._vllm_error: Optional[Exception] = None
+
+        if self.backend == "vllm":
+            try:
+                from cloud_arena.vllm_engine import VLLMEngine
+
+                self._vllm = VLLMEngine(
+                    self.resolved_model_name,
+                    tensor_parallel_size=self.tensor_parallel_size,
+                    max_tokens=self.max_tokens,
+                )
+            except Exception as exc:  # pragma: no cover - optional dependency
+                self._vllm_error = exc
+                self.logger.warning("vLLM backend unavailable, falling back to stub generation: %s", exc)
 
     def generate(self, prompt: str, temperature: float = 0.8, action_type: Optional[str] = None, resource_id: Optional[str] = None) -> str:
+        if self._vllm is not None and action_type is None and resource_id is None:
+            responses = self.generate_batch([prompt], temperature=temperature)
+            if responses:
+                return responses[0]
         action = action_type or ("PATCH" if "vulnerability" in prompt.lower() else "ANALYZE")
         rid = resource_id or "res-1"
         self.tokens_used += max(1, len(prompt) // 4)
@@ -108,6 +148,16 @@ class LLMInterface:
                 "expected_outcome": "Improved security posture with controlled cost impact.",
             }
         )
+
+    async def batch_generate_async(self, prompts: List[str], temperature: float = 0.8) -> List[str]:
+        if self._vllm is not None:
+            return await self._vllm.batch_generate(prompts, temperature=temperature)
+        return [self.generate(prompt, temperature=temperature) for prompt in prompts]
+
+    def generate_batch(self, prompts: List[str], temperature: float = 0.8) -> List[str]:
+        if self._vllm is None:
+            return [self.generate(prompt, temperature=temperature) for prompt in prompts]
+        return self._run_async(self.batch_generate_async(prompts, temperature=temperature))
 
     def parse_json_response(self, response: str) -> Optional[Dict[str, object]]:
         cleaned = response.strip().replace("```json", "").replace("```", "").strip()
@@ -168,6 +218,43 @@ class LLMInterface:
         total = self.cache_hits + self.cache_misses
         return 0.0 if total == 0 else (self.cache_hits / total)
 
+    def supports_batch_generation(self) -> bool:
+        return self._vllm is not None
+
+    @staticmethod
+    def _parse_model_name(model_name: str) -> Tuple[str, str]:
+        if ":" in model_name:
+            backend, resolved = model_name.split(":", 1)
+            if backend in {"openai", "anthropic", "local", "vllm"}:
+                return backend, resolved or "dummy"
+        return "local", model_name
+
+    @staticmethod
+    def _run_async(coro):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(coro)
+
+        result: Dict[str, object] = {}
+        error: Dict[str, BaseException] = {}
+
+        def _runner() -> None:
+            loop = asyncio.new_event_loop()
+            try:
+                result["value"] = loop.run_until_complete(coro)
+            except BaseException as exc:  # pragma: no cover - async bridge
+                error["exc"] = exc
+            finally:
+                loop.close()
+
+        thread = threading.Thread(target=_runner, daemon=True)
+        thread.start()
+        thread.join()
+        if "exc" in error:
+            raise error["exc"]
+        return result.get("value", [])
+
 
 class GRPOTrainer:
     def __init__(self, llm: LLMInterface, env: AWSCostEnv, cfg: GRPOConfig):
@@ -200,11 +287,14 @@ class GRPOTrainer:
         self.norm_safety = RunningNorm()
         self.norm_env = RunningNorm()
         self.norm_terminal = RunningNorm()
+        self.dpo_exporter = DPOExporter(cfg.dpo_export_dir) if cfg.dpo_export_enabled else None
         self.metrics = {
             "invalid_json": 0,
             "fallback_count": 0,
             "duplicate_actions": 0,
             "policy_entropy": [],
+            "vllm_batches": 0,
+            "dpo_records": 0,
         }
 
     def build_system_prompt(self, state: Dict[str, object]) -> str:
@@ -249,13 +339,29 @@ class GRPOTrainer:
     ) -> List[Dict[str, object]]:
         out: List[Dict[str, object]] = []
         seen = set()
+        if self.llm.supports_batch_generation():
+            for parsed in self._sample_group_responses_batch(
+                prompt=prompt,
+                group_size=group_size,
+                temperature=temperature,
+                valid_resource_ids=valid_resource_ids,
+            ):
+                key = (str(parsed["action_type"]).upper(), str(parsed["resource_id"]))
+                if key in seen:
+                    self.metrics["duplicate_actions"] += 1
+                    continue
+                seen.add(key)
+                out.append(parsed)
+                if len(out) >= group_size:
+                    return out
         if torch is not None and self.policy is not None:
             obs_tensor = torch.tensor(obs, dtype=torch.float32, device=self.device).unsqueeze(0)
             logits = self.policy(obs_tensor)
             probs = torch.softmax(logits / max(temperature, 1e-4), dim=-1).squeeze(0)
             entropy = float((-(probs * torch.log(probs + 1e-8))).sum().item())
             self.metrics["policy_entropy"].append(entropy)
-            for _ in range(group_size * 3):
+            remaining = max(group_size - len(out), 0)
+            for _ in range(max(remaining * 3, 1)):
                 idx = int(torch.multinomial(probs, num_samples=1).item())
                 action_type = self.action_names[idx]
                 rid = random.choice(valid_resource_ids) if valid_resource_ids else "res-1"
@@ -274,7 +380,7 @@ class GRPOTrainer:
                 if len(out) >= group_size:
                     break
         else:
-            for _ in range(group_size):
+            while len(out) < group_size:
                 parsed = self.llm.canonical_fallback(valid_resource_ids)
                 out.append(parsed)
 
@@ -283,9 +389,45 @@ class GRPOTrainer:
             key = (str(parsed.get("action_type", "")).upper(), str(parsed.get("resource_id", "")))
             if key in seen:
                 self.metrics["duplicate_actions"] += 1
-                continue
+                if valid_resource_ids:
+                    parsed = dict(parsed)
+                    parsed["resource_id"] = valid_resource_ids[len(out) % len(valid_resource_ids)]
+                    key = (str(parsed.get("action_type", "")).upper(), str(parsed.get("resource_id", "")))
+                if key in seen:
+                    out.append(parsed)
+                    continue
             seen.add(key)
             out.append(parsed)
+        return out
+
+    def _sample_group_responses_batch(
+        self,
+        *,
+        prompt: str,
+        group_size: int,
+        temperature: float,
+        valid_resource_ids: List[str],
+    ) -> List[Dict[str, object]]:
+        prompts = [prompt] * max(group_size * 2, group_size)
+        raw_responses = self.llm.generate_batch(prompts, temperature=temperature)
+        self.metrics["vllm_batches"] += 1
+
+        out: List[Dict[str, object]] = []
+        seen_hashes = set()
+        for raw in raw_responses:
+            resp_hash = hashlib.md5(raw.encode("utf-8")).hexdigest()[:16]
+            if resp_hash in seen_hashes and len(out) < group_size - 1:
+                self.metrics["duplicate_actions"] += 1
+                continue
+            seen_hashes.add(resp_hash)
+            parsed = self.llm.parse_json_response(raw)
+            if parsed is None:
+                self.metrics["invalid_json"] += 1
+                parsed = self.llm.canonical_fallback(valid_resource_ids)
+                self.metrics["fallback_count"] += 1
+            out.append(parsed)
+            if len(out) >= group_size:
+                break
         return out
 
     def compute_group_advantages(self, rewards: List[float]) -> np.ndarray:
@@ -375,6 +517,14 @@ class GRPOTrainer:
             vetoed += int(result["info"].get("safety_violation", 0))
 
             candidate_rewards = [self._score_candidate(item) for item in group]
+            if self.dpo_exporter is not None:
+                for item, reward_score in zip(group, candidate_rewards):
+                    self.dpo_exporter.export_episode(
+                        prompt=prompt,
+                        completion=json.dumps(item),
+                        reward=reward_score,
+                    )
+                self.metrics["dpo_records"] += len(group)
             advantages = self.compute_group_advantages(candidate_rewards)
             action_idx = [self.action_to_idx.get(str(item.get("action_type", "NOOP")).upper(), 0) for item in group]
             obs_batch = np.repeat(obs.reshape(1, -1), len(group), axis=0)
@@ -417,6 +567,8 @@ class GRPOTrainer:
             "fallback_rate": self.metrics["fallback_count"] / max(step * self.cfg.group_size, 1),
             "duplicate_action_rate": self.metrics["duplicate_actions"] / max(step * self.cfg.group_size, 1),
             "policy_entropy": float(np.mean(np.asarray(self.metrics["policy_entropy"], dtype=np.float32))) if self.metrics["policy_entropy"] else 0.0,
+            "vllm_batches": float(self.metrics["vllm_batches"]),
+            "dpo_records": float(self.metrics["dpo_records"]),
         }
         return total_reward, info, episode_buffer
 
@@ -566,6 +718,11 @@ class GRPOTrainer:
             if self.ref_policy is not None and self.policy is not None:
                 self.ref_policy.load_state_dict(self.policy.state_dict())
 
+    def flush_dpo_exports(self, prefix: str = "episodes") -> Dict[str, object]:
+        if self.dpo_exporter is None:
+            return {}
+        return self.dpo_exporter.flush(prefix=prefix)
+
 
 def extract_action_and_reasoning(response_text: str) -> Tuple[str, str]:
     try:
@@ -598,6 +755,9 @@ def train_llm(
 ):
     _ = (clip_epsilon, entropy_coef, max_gen_tokens)  # kept for API compatibility
     log_lines: List[str] = []
+    dpo_enabled = os.environ.get("DPO_EXPORT_ENABLED", "0").lower() in {"1", "true", "yes", "on"}
+    dpo_output_dir = os.environ.get("DPO_EXPORT_DIR", "dpo_data")
+    vllm_tensor_parallel_size = int(os.environ.get("VLLM_TENSOR_PARALLEL_SIZE", "1"))
 
     def log(msg: str) -> None:
         log_lines.append(msg)
@@ -629,16 +789,30 @@ def train_llm(
             temperature=float(temperature),
             seed=int(seed + idx),
             kl_coef=float(kl_coef),
+            dpo_export_enabled=dpo_enabled,
+            dpo_export_dir=dpo_output_dir,
+            vllm_tensor_parallel_size=vllm_tensor_parallel_size,
         )
         env = AWSCostEnv(phase=0, seed=cfg.seed)
-        llm = LLMInterface(model_name=name, seed=cfg.seed)
+        llm = LLMInterface(
+            model_name=name,
+            seed=cfg.seed,
+            max_tokens=int(max_gen_tokens),
+            tensor_parallel_size=cfg.vllm_tensor_parallel_size,
+        )
         trainer = GRPOTrainer(llm=llm, env=env, cfg=cfg)
 
         start = time.time()
         rewards, stats, iter_logs = trainer.train(num_iterations=cfg.num_iterations, progress_callback=None)
         elapsed = time.time() - start
         eval_metrics = trainer.evaluate_deterministic(n_eval=5)
+        dpo_manifest = trainer.flush_dpo_exports(prefix=f"episodes_{short}")
         log(f"Completed {short} in {elapsed:.1f}s | pre={rewards[0]:+.3f} post={rewards[-1]:+.3f} win_rate={eval_metrics['win_rate']:.2f}")
+        if dpo_manifest:
+            log(
+                "DPO export saved: "
+                f"{dpo_manifest.get('train_path', '')} | {dpo_manifest.get('valid_path', '')}"
+            )
         all_results[short] = rewards
         all_stats[short] = stats
         full_log.append(
@@ -650,6 +824,7 @@ def train_llm(
                 "eval": eval_metrics,
                 "iterations": iter_logs,
                 "cache_hit_rate": llm.cache_hit_rate(),
+                "dpo_export": dpo_manifest,
             }
         )
 

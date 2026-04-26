@@ -75,6 +75,12 @@ The trainer retries invalid outputs and falls back to safe `NOOP` payloads.
 - Group size: `4`
 - Temperature: `0.8`
 - Backend target example: `openai:gpt-4o-mini`
+- Optional high-throughput backend example: `vllm:meta-llama/Llama-2-7B-Chat`
+
+## Optional Runtime Extensions
+
+- vLLM batching: enter a `vllm:<model-id>` backend target after installing `vllm` on a compatible GPU image.
+- DPO export: set `DPO_EXPORT_ENABLED=1` to write reward-labeled JSONL episodes into `dpo_data/` during training.
 
 ## Validation Criteria
 

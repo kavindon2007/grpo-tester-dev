@@ -116,7 +116,7 @@ with gr.Blocks(title="Cloud Arena RL") as demo:
 
     with gr.Tab("🧠 LLM RL"):
         gr.Markdown("### Multi-Model RL Benchmark — Unified GRPO")
-        gr.Markdown("> Comma-separate backend targets (`openai:...`, `anthropic:...`, `local:...`) to run sequentially.")
+        gr.Markdown("> Comma-separate backend targets (`openai:...`, `anthropic:...`, `local:...`, `vllm:...`) to run sequentially.")
         llm_model = gr.Textbox(
             value="openai:gpt-4o-mini, anthropic:claude-3-5-sonnet-20241022, local:dummy",
             label="Model(s) — comma-separated for multi-model benchmark"
