@@ -2,6 +2,7 @@
 # Extracted from cloud_arena_final.py (Cells 4-5)
 
 import os
+import json
 import numpy as np
 import torch
 from typing import List
@@ -134,24 +135,27 @@ def evaluate_llm_grpo(model, tokenizer, n_eval=20, steps_per_episode=15, seed=12
     import random
     import torch
 
-    from cloud_arena.llm_environment import SB3Adapter
-    from cloud_arena.llm_training import extract_action_and_reasoning, format_prompt
+    from cloud_arena.llm_environment import AWSCostEnv
+    from cloud_arena.llm_training import LLMInterface, format_prompt
 
     random.seed(seed)
     np.random.seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
-    env = SB3Adapter()
+    env = AWSCostEnv(phase=0, seed=seed)
+    llm = model if isinstance(model, LLMInterface) else LLMInterface("local:dummy", seed=seed)
     metrics = {
         "episodes": n_eval,
         "win_rate": 0.0,
-        "avg_savings_pct": 0.0,
+        "avg_cost_improvement": 0.0,
         "avg_episode_len": 0.0,
         "safety_violation_rate": 0.0,
-        "action_distribution": {str(i): 0 for i in range(5)},
+        "action_distribution": {k: 0 for k in env.__class__.__dict__.get("ACTION_SCHEMA", {})},
         "avg_reward_components": {},
     }
+    if not metrics["action_distribution"]:
+        metrics["action_distribution"] = {"NOOP": 0}
 
     wins = 0
     total_savings = 0.0
@@ -161,40 +165,48 @@ def evaluate_llm_grpo(model, tokenizer, n_eval=20, steps_per_episode=15, seed=12
     total_component_steps = 0
 
     for _ in range(n_eval):
-        _, _ = env.reset()
+        env.reset()
         done = False
         step_count = 0
         last_info = {}
         while not done and step_count < steps_per_episode:
-            state_dict = env.core._get_internal_state()
+            state_dict = env._state()
             prompt = format_prompt(state_dict)
-            inputs = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=512)
-            input_ids = inputs["input_ids"].to(model.device)
-            attn_mask = inputs["attention_mask"].to(model.device)
-            with torch.no_grad():
-                out = model.generate(
-                    input_ids=input_ids,
-                    attention_mask=attn_mask,
-                    max_new_tokens=80,
-                    do_sample=False,
-                    pad_token_id=tokenizer.pad_token_id,
-                )
-            response = tokenizer.decode(out[0][input_ids.shape[1] :], skip_special_tokens=True)
-            action, _ = extract_action_and_reasoning(response)
-            metrics["action_distribution"][str(action)] += 1
+            if tokenizer is None:
+                response = llm.generate(prompt, temperature=0.0)
+            else:
+                inputs = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=512)
+                input_ids = inputs["input_ids"].to(model.device)
+                attn_mask = inputs["attention_mask"].to(model.device)
+                with torch.no_grad():
+                    out = model.generate(
+                        input_ids=input_ids,
+                        attention_mask=attn_mask,
+                        max_new_tokens=80,
+                        do_sample=False,
+                        pad_token_id=tokenizer.pad_token_id,
+                    )
+                response = tokenizer.decode(out[0][input_ids.shape[1] :], skip_special_tokens=True)
+            try:
+                payload = json.loads(response.replace("```json", "").replace("```", "").strip())
+            except Exception:
+                payload = {"action_type": "NOOP", "resource_id": "res-1"}
+            action_type = str(payload.get("action_type", "NOOP")).upper()
+            resource_id = str(payload.get("resource_id", "res-1"))
+            metrics["action_distribution"][action_type] = metrics["action_distribution"].get(action_type, 0) + 1
 
-            _, _, terminated, truncated, info = env.step(action)
-            done = bool(terminated or truncated)
+            step_result = env.step({"type": action_type, "resource_id": resource_id, "llm_response": payload})
+            done = bool(step_result["done"])
             step_count += 1
-            last_info = info
-            total_safety_violations += int(info.get("safety_violation", 0))
-            rc = info.get("reward_components", {})
+            last_info = step_result["info"]
+            total_safety_violations += int(last_info.get("safety_violation", 0))
+            rc = last_info.get("reward_components", {})
             for k, v in rc.items():
                 reward_components_sum[k] = reward_components_sum.get(k, 0.0) + float(v)
             total_component_steps += 1
 
         wins += int(last_info.get("win", False))
-        total_savings += float(last_info.get("savings_pct", 0.0))
+        total_savings += float(1.0 - env._cost_ratio())
         total_steps += step_count
 
     total_actions = max(sum(metrics["action_distribution"].values()), 1)
@@ -202,7 +214,7 @@ def evaluate_llm_grpo(model, tokenizer, n_eval=20, steps_per_episode=15, seed=12
         k: round(v / total_actions, 4) for k, v in metrics["action_distribution"].items()
     }
     metrics["win_rate"] = round(wins / max(n_eval, 1), 4)
-    metrics["avg_savings_pct"] = round(total_savings / max(n_eval, 1), 3)
+    metrics["avg_cost_improvement"] = round(total_savings / max(n_eval, 1), 3)
     metrics["avg_episode_len"] = round(total_steps / max(n_eval, 1), 3)
     metrics["safety_violation_rate"] = round(total_safety_violations / max(total_steps, 1), 4)
     metrics["avg_reward_components"] = {

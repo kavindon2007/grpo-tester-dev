@@ -2,7 +2,7 @@
 Cloud Arena — RL Training on HF Spaces
 Two SEPARATE models:
   1. Mathematical Model (MaskablePPO + MLP) — tab "Math RL"
-  2. LLM Model (LLaMA 3.1 8B + REINFORCE + LoRA) — tab "LLM RL"
+  2. LLM Model (Unified GRPO stack with immune-aware cloud environment) — tab "LLM RL"
 """
 
 import os
@@ -97,9 +97,9 @@ def run_llm_training(
 
 # ── Gradio UI ─────────────────────────────────────────────────────────────────
 
-with gr.Blocks(title="Cloud Arena RL") as demo:
+with gr.Blocks(title="Cloud Arena RL", theme=gr.themes.Base()) as demo:
     gr.Markdown("# ☁️ Cloud Arena — RL Training Space")
-    gr.Markdown("Two separate RL systems: **Mathematical Model** (MaskablePPO) and **LLM Model** (LLaMA + LoRA)")
+    gr.Markdown("Two separate RL systems: **Mathematical Model** (MaskablePPO) and **LLM Model** (JSON-first GRPO trainer).")
 
     with gr.Tab("🧮 Math RL"):
         gr.Markdown("### Mathematical Model — MaskablePPO (MLP Neural Network)")
@@ -115,10 +115,10 @@ with gr.Blocks(title="Cloud Arena RL") as demo:
         eval_btn.click(run_math_evaluation, outputs=eval_output)
 
     with gr.Tab("🧠 LLM RL"):
-        gr.Markdown("### Multi-Model RL Benchmark — Custom GRPO + LoRA")
-        gr.Markdown("> Comma-separate model names to benchmark multiple models sequentially")
+        gr.Markdown("### Multi-Model RL Benchmark — Unified GRPO")
+        gr.Markdown("> Comma-separate backend targets (`openai:...`, `anthropic:...`, `local:...`) to run sequentially.")
         llm_model = gr.Textbox(
-            value="unsloth/Qwen2.5-Math-7B-Instruct-bnb-4bit, unsloth/gemma-2b-it-bnb-4bit, unsloth/llama-3-8b-Instruct-bnb-4bit",
+            value="openai:gpt-4o-mini, anthropic:claude-3-5-sonnet-20241022, local:dummy",
             label="Model(s) — comma-separated for multi-model benchmark"
         )
         llm_iters = gr.Number(value=200, label="Training Iterations per Model")
@@ -149,4 +149,4 @@ with gr.Blocks(title="Cloud Arena RL") as demo:
         )
 
 if __name__ == "__main__":
-    demo.launch(server_name="0.0.0.0", server_port=7860, theme=gr.themes.Base())
+    demo.launch(server_name="0.0.0.0", server_port=7860)

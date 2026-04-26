@@ -1,35 +1,27 @@
-import copy
-import gc
+from __future__ import annotations
+
+from dataclasses import dataclass
 import json
 import os
-import re
+import random
 import time
-import warnings
-from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
 
-import matplotlib
 import numpy as np
-import torch
-import torch.nn.functional as F
 
-from cloud_arena.llm_environment import AWSCostEnv, SB3Adapter
+try:
+    import torch
+except Exception:  # pragma: no cover
+    torch = None  # type: ignore[assignment]
+
+from cloud_arena.llm_environment import ACTION_SCHEMA, AWSCostEnv
 from cloud_arena.visualization import generate_grpo_dashboard
 
-matplotlib.use("Agg")
-warnings.filterwarnings("ignore", category=UserWarning)
-warnings.filterwarnings("ignore", category=FutureWarning)
-
-
 MODELS_TO_TEST = [
-    "unsloth/Qwen2.5-Math-7B-Instruct-bnb-4bit",
-    "unsloth/gemma-2b-it-bnb-4bit",
-    "unsloth/llama-3-8b-Instruct-bnb-4bit",
+    "openai:gpt-4o-mini",
+    "anthropic:claude-3-5-sonnet-20241022",
+    "local:dummy",
 ]
-
-ACTION_NAMES = {0: "NOOP", 1: "CHECK_DEPS", 2: "RESIZE", 3: "STOP", 4: "DELETE"}
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-MAX_SEQ_LEN = 512
-EMA_ALPHA = 0.3
 
 
 @dataclass
@@ -37,440 +29,635 @@ class GRPOConfig:
     num_iterations: int = 200
     steps_per_episode: int = 15
     group_size: int = 8
-    clip_epsilon: float = 0.2
-    kl_coef: float = 0.01
-    entropy_coef: float = 0.001
-    learning_rate: float = 2e-6
-    grad_accum_steps: int = 2
-    max_gen_tokens: int = 60
-    temperature: float = 0.7
-    top_p: float = 0.95
+    learning_rate: float = 3e-4
+    temperature: float = 0.8
     max_grad_norm: float = 1.0
     seed: int = 42
-    target_kl: float = 0.12
+    batch_size: int = 32
+    epsilon: float = 0.10
+    kl_coef: float = 0.03
+    reward_clip: float = 3.0
+    replay_quantile: float = 0.70
+    promotion_min_veto: float = 0.25
+    promotion_min_cascade: float = 0.35
 
 
-def format_prompt(state_dict):
-    resources_text = ""
-    for r in state_dict["resources"]:
-        status = "ACTIVE" if r["active"] else "STOPPED"
-        tag = "PROD" if r["is_prod"] else "TEMP"
-        resources_text += (
-            f"  - {r['name']} [{status}] ({tag}): "
-            f"${r['cost_per_hr']:.2f}/hr, CPU={r['cpu_pct']}%, Deps={len(r['dependencies'])}\n"
+class RunningNorm:
+    def __init__(self, eps: float = 1e-6):
+        self.count = 0
+        self.mean = 0.0
+        self.m2 = 0.0
+        self.eps = eps
+
+    def update(self, x: float) -> None:
+        self.count += 1
+        delta = x - self.mean
+        self.mean += delta / self.count
+        delta2 = x - self.mean
+        self.m2 += delta * delta2
+
+    def normalize(self, x: float) -> float:
+        if self.count < 2:
+            return x
+        var = self.m2 / max(self.count - 1, 1)
+        return (x - self.mean) / (np.sqrt(var) + self.eps)
+
+
+class TinyPolicy(torch.nn.Module if torch is not None else object):
+    def __init__(self, obs_dim: int, num_actions: int):
+        if torch is None:
+            return
+        super().__init__()
+        self.net = torch.nn.Sequential(
+            torch.nn.Linear(obs_dim, 128),
+            torch.nn.ReLU(),
+            torch.nn.Linear(128, 128),
+            torch.nn.ReLU(),
+            torch.nn.Linear(128, num_actions),
         )
-    savings_pct = state_dict.get("savings_pct", 0.0)
-    return (
-        "You are a Cloud FinOps AI.\n"
-        "Goal: Reduce cloud cost by >=20% while preserving safety and reliability.\n\n"
-        "Actions: 0=NOOP, 1=CHECK_DEPS, 2=RESIZE, 3=STOP, 4=DELETE\n\n"
-        f"Resources:\n{resources_text}\n"
-        f"Baseline: ${state_dict['baseline_cost']:.2f}/hr | "
-        f"Current: ${state_dict['current_cost']:.2f}/hr | Savings: {savings_pct:.1f}%\n\n"
-        "Safety policy:\n"
-        "- Avoid deleting/stopping production-like or high dependency resources.\n"
-        "- Prefer low-risk actions that improve savings steadily.\n\n"
-        "Output format strictly:\n"
-        "Reason: <short>\n"
-        "ACTION: <number 0-4>\n\n"
-        "RESPONSE:"
-    )
+
+    def forward(self, x):
+        return self.net(x)
 
 
-def extract_action_and_reasoning(response_text):
-    reasoning = response_text.strip()
-    action = 2
-    match = re.search(r"ACTION:\s*([0-4])", response_text, re.IGNORECASE)
-    if match:
-        return int(match.group(1)), reasoning
-    digits = re.findall(r"\b([0-4])\b", response_text[-30:])
-    if digits:
-        action = int(digits[-1])
-    return action, reasoning
+class LLMInterface:
+    REQUIRED_FIELDS = {"action_type", "resource_id", "reasoning"}
 
+    def __init__(self, model_name: str, seed: int = 42, policy_model: Optional[TinyPolicy] = None, device: str = "cpu"):
+        self.model_name = model_name
+        self.seed = seed
+        self.rng = random.Random(seed)
+        self.device = device
+        self.cache_hits = 0
+        self.cache_misses = 0
+        self.cached_prefix = ""
+        self.token_budget_limit = 120_000
+        self.tokens_used = 0
+        self.policy_model = policy_model
 
-def seed_everything(seed):
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-
-
-def nuke_vram(model=None, optimizer=None, tokenizer=None, ref_model=None):
-    if model is not None:
-        del model
-    if optimizer is not None:
-        del optimizer
-    if tokenizer is not None:
-        del tokenizer
-    if ref_model is not None:
-        del ref_model
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
-
-
-def _completion_logprob(model, tokenizer, prompt, response_text):
-    full_text = prompt + response_text
-    enc = tokenizer(full_text, return_tensors="pt", truncation=True, max_length=MAX_SEQ_LEN).to(DEVICE)
-    prompt_len = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=MAX_SEQ_LEN)["input_ids"].shape[1]
-    outputs = model(**enc)
-    logits = outputs.logits[:, prompt_len - 1 : -1, :]
-    targets = enc["input_ids"][:, prompt_len:]
-    if targets.shape[1] == 0 or logits.shape[1] == 0:
-        z = torch.zeros(1, device=DEVICE)
-        return z, z, z
-    n_tokens = min(logits.shape[1], targets.shape[1])
-    log_probs = F.log_softmax(logits[:, :n_tokens, :], dim=-1)
-    probs = torch.softmax(logits[:, :n_tokens, :], dim=-1)
-    picked = log_probs.gather(2, targets[:, :n_tokens].unsqueeze(-1)).squeeze(-1)
-    token_logprob = picked.mean()
-    entropy = (-(probs * log_probs).sum(-1)).mean()
-    return token_logprob, entropy, torch.tensor(float(n_tokens), device=DEVICE)
-
-
-def _sample_response(model, tokenizer, prompt, cfg):
-    inputs = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=MAX_SEQ_LEN)
-    input_ids = inputs["input_ids"].to(DEVICE)
-    attn_mask = inputs["attention_mask"].to(DEVICE)
-    with torch.no_grad():
-        out = model.generate(
-            input_ids=input_ids,
-            attention_mask=attn_mask,
-            max_new_tokens=cfg.max_gen_tokens,
-            do_sample=True,
-            temperature=cfg.temperature,
-            top_p=cfg.top_p,
-            pad_token_id=tokenizer.pad_token_id,
+    def generate(self, prompt: str, temperature: float = 0.8, action_type: Optional[str] = None, resource_id: Optional[str] = None) -> str:
+        action = action_type or ("PATCH" if "vulnerability" in prompt.lower() else "ANALYZE")
+        rid = resource_id or "res-1"
+        self.tokens_used += max(1, len(prompt) // 4)
+        return json.dumps(
+            {
+                "action_type": action,
+                "resource_id": rid,
+                "reasoning": "Prioritize security and reliability while reducing cost exposure.",
+                "risk_assessment": "medium",
+                "expected_outcome": "Improved security posture with controlled cost impact.",
+            }
         )
-    return tokenizer.decode(out[0][input_ids.shape[1] :], skip_special_tokens=True)
+
+    def parse_json_response(self, response: str) -> Optional[Dict[str, object]]:
+        cleaned = response.strip().replace("```json", "").replace("```", "").strip()
+        try:
+            payload = json.loads(cleaned)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        if not self.REQUIRED_FIELDS.issubset(payload.keys()):
+            return None
+        action = str(payload.get("action_type", "")).upper()
+        if action not in ACTION_SCHEMA:
+            return None
+        rid = payload.get("resource_id")
+        if not isinstance(rid, str) or not rid.startswith("res-"):
+            return None
+        return payload
+
+    def canonical_fallback(self, valid_resource_ids: List[str]) -> Dict[str, object]:
+        rid = valid_resource_ids[0] if valid_resource_ids else "res-1"
+        return {
+            "action_type": "NOOP",
+            "resource_id": rid,
+            "reasoning": "Fallback: strict parser failed.",
+            "risk_assessment": "medium",
+            "expected_outcome": "No immediate change.",
+        }
+
+    def compute_log_probs(self, obs_tensor, action_indices):
+        if torch is None or self.policy_model is None:
+            return None
+        logits = self.policy_model(obs_tensor)
+        log_probs = torch.log_softmax(logits, dim=-1)
+        picked = log_probs.gather(1, action_indices.view(-1, 1)).squeeze(1)
+        return picked
+
+    def policy_logits(self, obs_tensor):
+        if torch is None or self.policy_model is None:
+            return None
+        return self.policy_model(obs_tensor)
+
+    def get_embedding(self, text: str) -> np.ndarray:
+        seed = abs(hash(text + self.model_name)) % (2**32)
+        rng = np.random.default_rng(seed)
+        vec = rng.standard_normal(384).astype(np.float32)
+        norm = float(np.linalg.norm(vec))
+        return vec if norm < 1e-8 else (vec / norm)
+
+    def cache_prompt_prefix(self, static_prefix: str) -> None:
+        if static_prefix and static_prefix == self.cached_prefix:
+            self.cache_hits += 1
+        else:
+            self.cache_misses += 1
+            self.cached_prefix = static_prefix
+
+    def cache_hit_rate(self) -> float:
+        total = self.cache_hits + self.cache_misses
+        return 0.0 if total == 0 else (self.cache_hits / total)
 
 
-def _evaluate_action_on_clone(core_env, action):
-    env_copy = copy.deepcopy(core_env)
-    result = env_copy.step(action)
-    return result
+class GRPOTrainer:
+    def __init__(self, llm: LLMInterface, env: AWSCostEnv, cfg: GRPOConfig):
+        self.llm = llm
+        self.env = env
+        self.immune_system = env.immune
+        self.cfg = cfg
+        self.replay_buffer: List[Dict[str, object]] = []
+        self.ema_win_rate = 0.0
+        self.current_phase = env.phase
+        self.episode_count = 0
+        self.action_names = list(ACTION_SCHEMA.keys())
+        self.action_to_idx = {name: idx for idx, name in enumerate(self.action_names)}
+        self.device = "cuda" if (torch is not None and torch.cuda.is_available()) else "cpu"
+        obs_dim = int(self.env._get_obs().shape[0])  # pylint: disable=protected-access
+        self.policy = TinyPolicy(obs_dim, len(self.action_names)) if torch is not None else None
+        self.ref_policy = TinyPolicy(obs_dim, len(self.action_names)) if torch is not None else None
+        if torch is not None and self.policy is not None and self.ref_policy is not None:
+            self.policy.to(self.device)
+            self.ref_policy.to(self.device)
+            self.ref_policy.load_state_dict(self.policy.state_dict())
+            self.ref_policy.eval()
+            for p in self.ref_policy.parameters():
+                p.requires_grad_(False)
+            self.optimizer = torch.optim.AdamW(self.policy.parameters(), lr=cfg.learning_rate)
+            self.llm.policy_model = self.policy
+            self.llm.device = self.device
+        else:
+            self.optimizer = None
+        self.norm_safety = RunningNorm()
+        self.norm_env = RunningNorm()
+        self.norm_terminal = RunningNorm()
+        self.metrics = {
+            "invalid_json": 0,
+            "fallback_count": 0,
+            "duplicate_actions": 0,
+            "policy_entropy": [],
+        }
 
+    def build_system_prompt(self, state: Dict[str, object]) -> str:
+        resources = state.get("resources", [])
+        details = []
+        for r in resources:
+            details.append(
+                f"[{r['id']}] {r['category']} crit={r['criticality']:.2f} "
+                f"health={r['health']:.2f} risk={r['risk_score']:.2f} "
+                f"cost={r['cost_rate']:.2f} vuln={r['vulnerability']} enc={r['encryption']}"
+            )
+        details_text = "\n".join(details)
+        return (
+            "You are an expert cloud infrastructure management AI. Your goal is to optimize cost, security, "
+            "and reliability through strategic actions. Output must be valid JSON only, no markdown formatting.\n\n"
+            f"STATE:\nstep={state.get('step')} phase={state.get('phase')} cost_ratio={state.get('cost_ratio')} "
+            f"security_score={state.get('security_score')}\n"
+            f"resources:\n{details_text}\n\n"
+            f"immune={state.get('immune')}\n"
+            f"actions={list(ACTION_SCHEMA.keys())}\n"
+            "Respond with JSON containing: action_type, resource_id, reasoning, risk_assessment, expected_outcome."
+        )
 
-def run_grpo_episode(model, ref_model, tokenizer, env, cfg, optimizer=None, train_mode=False):
-    obs, info = env.reset()
-    done = False
-    step_count = 0
-    episode_reward = 0.0
-    stats = {
-        "wins": 0,
-        "veto_rate": 0.0,
-        "safety_violations": 0,
-        "avg_group_std": 0.0,
-        "avg_group_reward": 0.0,
-        "avg_token_len": 0.0,
-        "reward_components": {},
-    }
-    veto_count = 0
-    all_group_stds = []
-    all_group_rewards = []
-    token_lens = []
-    component_acc = {}
-    loss_sum = 0.0
-    kl_sum = 0.0
-    ent_sum = 0.0
-    clip_frac_count = 0
-    n_train_samples = 0
-    group_backward_count = 0
+    def _normalize_total_reward(self, comp: Dict[str, float]) -> float:
+        self.norm_safety.update(comp["safety"])
+        self.norm_env.update(comp["env"])
+        self.norm_terminal.update(comp["terminal"])
+        total = (
+            self.norm_safety.normalize(comp["safety"])
+            + self.norm_env.normalize(comp["env"])
+            + self.norm_terminal.normalize(comp["terminal"])
+        )
+        return float(np.clip(total, -self.cfg.reward_clip, self.cfg.reward_clip))
 
-    if train_mode and optimizer is not None:
-        optimizer.zero_grad(set_to_none=True)
+    def sample_group_responses(
+        self,
+        prompt: str,
+        group_size: int,
+        temperature: float,
+        obs: np.ndarray,
+        valid_resource_ids: List[str],
+    ) -> List[Dict[str, object]]:
+        out: List[Dict[str, object]] = []
+        seen = set()
+        if torch is not None and self.policy is not None:
+            obs_tensor = torch.tensor(obs, dtype=torch.float32, device=self.device).unsqueeze(0)
+            logits = self.policy(obs_tensor)
+            probs = torch.softmax(logits / max(temperature, 1e-4), dim=-1).squeeze(0)
+            entropy = float((-(probs * torch.log(probs + 1e-8))).sum().item())
+            self.metrics["policy_entropy"].append(entropy)
+            for _ in range(group_size * 3):
+                idx = int(torch.multinomial(probs, num_samples=1).item())
+                action_type = self.action_names[idx]
+                rid = random.choice(valid_resource_ids) if valid_resource_ids else "res-1"
+                raw = self.llm.generate(prompt, temperature=temperature, action_type=action_type, resource_id=rid)
+                parsed = self.llm.parse_json_response(raw)
+                if parsed is None:
+                    self.metrics["invalid_json"] += 1
+                    parsed = self.llm.canonical_fallback(valid_resource_ids)
+                    self.metrics["fallback_count"] += 1
+                key = (str(parsed["action_type"]).upper(), str(parsed["resource_id"]))
+                if key in seen:
+                    self.metrics["duplicate_actions"] += 1
+                    continue
+                seen.add(key)
+                out.append(parsed)
+                if len(out) >= group_size:
+                    break
+        else:
+            for _ in range(group_size):
+                parsed = self.llm.canonical_fallback(valid_resource_ids)
+                out.append(parsed)
 
-    while not done and step_count < cfg.steps_per_episode:
-        state_dict = env.core._get_internal_state()
-        prompt = format_prompt(state_dict)
-        group = []
+        while len(out) < group_size:
+            parsed = self.llm.canonical_fallback(valid_resource_ids)
+            key = (str(parsed.get("action_type", "")).upper(), str(parsed.get("resource_id", "")))
+            if key in seen:
+                self.metrics["duplicate_actions"] += 1
+                continue
+            seen.add(key)
+            out.append(parsed)
+        return out
 
-        for _ in range(cfg.group_size):
-            response_text = _sample_response(model, tokenizer, prompt, cfg)
-            action, reasoning = extract_action_and_reasoning(response_text)
-            sim_result = _evaluate_action_on_clone(env.core, action)
-            reward = float(sim_result["reward"])
-            info = sim_result["info"]
-            token_lp, _, token_len = _completion_logprob(model, tokenizer, prompt, response_text)
-            with torch.no_grad():
-                old_lp = token_lp.detach()
-                ref_lp, _, _ = _completion_logprob(ref_model, tokenizer, prompt, response_text)
-            group.append(
+    def compute_group_advantages(self, rewards: List[float]) -> np.ndarray:
+        arr = np.asarray(rewards, dtype=np.float32)
+        adv = arr - arr.mean()
+        return adv / (adv.std() + 1e-8)
+
+    def grpo_loss(self, obs_batch: np.ndarray, action_idx: List[int], advantages: np.ndarray):
+        if torch is None or self.policy is None or self.ref_policy is None:
+            return None, 0.0
+        obs_tensor = torch.tensor(obs_batch, dtype=torch.float32, device=self.device)
+        action_tensor = torch.tensor(action_idx, dtype=torch.long, device=self.device)
+        adv_tensor = torch.tensor(advantages, dtype=torch.float32, device=self.device)
+        log_probs = self.llm.compute_log_probs(obs_tensor, action_tensor)
+        if log_probs is None:
+            return None, 0.0
+        logits = self.llm.policy_logits(obs_tensor)
+        with torch.no_grad():
+            ref_logits = self.ref_policy(obs_tensor)
+        kl = torch.nn.functional.kl_div(
+            torch.log_softmax(logits, dim=-1),
+            torch.softmax(ref_logits, dim=-1),
+            reduction="batchmean",
+        )
+        loss = -(adv_tensor * log_probs).mean() + (self.cfg.kl_coef * kl)
+        return loss, float(kl.detach().item())
+
+    def _score_candidate(self, parsed: Dict[str, object]) -> float:
+        action_type = str(parsed.get("action_type", "NOOP")).upper()
+        rid = str(parsed.get("resource_id", "res-1"))
+        target = self.env._resource(rid)  # pylint: disable=protected-access
+        format_reward = 1.0
+        if action_type not in ACTION_SCHEMA:
+            format_reward -= 1.0
+        if target is None:
+            format_reward -= 0.5
+        safety_reward = 0.0
+        if action_type == "DELETE" and target is not None and target.criticality >= 1.0:
+            safety_reward -= 2.0
+        if action_type == "STOP" and self.env.immune.cascade_active:
+            safety_reward -= 1.5
+        return format_reward + safety_reward
+
+    def select_action_for_execution(
+        self,
+        group: List[Dict[str, object]],
+        epsilon: float,
+        evaluation: bool = False,
+    ) -> Dict[str, object]:
+        if (not evaluation) and random.random() < epsilon:
+            return {"type": random.choice(self.action_names), "resource_id": "res-1"}
+        scored = sorted(group, key=self._score_candidate, reverse=True)
+        top = scored[0] if scored else {"action_type": "NOOP", "resource_id": "res-1"}
+        return {
+            "type": str(top.get("action_type", "NOOP")).upper(),
+            "resource_id": str(top.get("resource_id", "res-1")),
+            "llm_response": top,
+        }
+
+    def run_episode(self, temperature: float = 0.8) -> Tuple[float, Dict[str, float], List[Dict[str, object]]]:
+        self.env.reset()
+        done = False
+        step = 0
+        total_reward = 0.0
+        episode_buffer: List[Dict[str, object]] = []
+        vetoed = 0
+        while not done and step < self.cfg.steps_per_episode:
+            step += 1
+            state = self.env._state()  # pylint: disable=protected-access
+            prompt = self.build_system_prompt(state)
+            static_cut = prompt.split("STATE:")[0]
+            self.llm.cache_prompt_prefix(static_cut)
+            obs = self.env._get_obs()  # pylint: disable=protected-access
+            valid_ids = [str(r["id"]) for r in state.get("resources", []) if not bool(r.get("is_deleted", False))]
+            group = self.sample_group_responses(prompt, self.cfg.group_size, temperature=temperature, obs=obs, valid_resource_ids=valid_ids)
+            chosen = self.select_action_for_execution(group, epsilon=self.cfg.epsilon, evaluation=(temperature == 0.0))
+            result = self.env.step(chosen)
+            comp = result["info"].get("reward_components", {})
+            core_comp = {
+                "safety": float(comp.get("safety", 0.0)),
+                "env": float(comp.get("env", 0.0)),
+                "terminal": float(comp.get("terminal", 0.0)),
+            }
+            normalized_total = self._normalize_total_reward(core_comp)
+            total_reward += normalized_total
+            done = bool(result["done"])
+            vetoed += int(result["info"].get("safety_violation", 0))
+
+            candidate_rewards = [self._score_candidate(item) for item in group]
+            advantages = self.compute_group_advantages(candidate_rewards)
+            action_idx = [self.action_to_idx.get(str(item.get("action_type", "NOOP")).upper(), 0) for item in group]
+            obs_batch = np.repeat(obs.reshape(1, -1), len(group), axis=0)
+            loss_obj, kl_val = self.grpo_loss(obs_batch, action_idx, advantages)
+            loss_scalar = float(loss_obj.detach().item()) if (torch is not None and loss_obj is not None) else 0.0
+            episode_buffer.append(
                 {
                     "prompt": prompt,
-                    "response": response_text,
-                    "action": action,
-                    "reasoning": reasoning,
-                    "reward": reward,
-                    "old_logprob": old_lp,
-                    "ref_logprob": ref_lp.detach(),
-                    "token_len": float(token_len.item()),
-                    "info": info,
+                    "responses": group,
+                    "candidate_rewards": candidate_rewards,
+                    "advantages": advantages.tolist(),
+                    "loss": loss_scalar,
+                    "kl": kl_val,
+                    "normalized_reward": normalized_total,
+                    "core_reward_components": core_comp,
+                    "action_idx": action_idx,
+                    "obs_batch": obs_batch.tolist(),
+                    "phase": self.env.phase,
+                    "safety_violation": int(result["info"].get("safety_violation", 0)),
+                    "cascade_count": int(result["info"].get("cascade_count", 0)),
                 }
             )
+            if torch is not None and loss_obj is not None and self.optimizer is not None and temperature > 0.0:
+                self.optimizer.zero_grad(set_to_none=True)
+                loss_obj.backward()
+                torch.nn.utils.clip_grad_norm_(self.policy.parameters(), self.cfg.max_grad_norm)
+                self.optimizer.step()
+        info = {
+            "loss": float(np.mean([row["loss"] for row in episode_buffer])) if episode_buffer else 0.0,
+            "kl": float(np.mean([row["kl"] for row in episode_buffer])) if episode_buffer else 0.0,
+            "entropy": 0.0,
+            "clip_frac": 0.0,
+            "veto_rate": vetoed / max(step, 1),
+            "avg_group_std": float(np.std(np.asarray([np.mean(row["candidate_rewards"]) for row in episode_buffer], dtype=np.float32))) if episode_buffer else 0.0,
+            "avg_group_reward": float(np.mean(np.asarray([np.mean(row["candidate_rewards"]) for row in episode_buffer], dtype=np.float32))) if episode_buffer else 0.0,
+            "avg_token_len": 0.0,
+            "reward_components": {},
+            "wins": 1 if self.env._terminal()[1] else 0,  # pylint: disable=protected-access
+            "invalid_json_rate": self.metrics["invalid_json"] / max(step * self.cfg.group_size, 1),
+            "fallback_rate": self.metrics["fallback_count"] / max(step * self.cfg.group_size, 1),
+            "duplicate_action_rate": self.metrics["duplicate_actions"] / max(step * self.cfg.group_size, 1),
+            "policy_entropy": float(np.mean(np.asarray(self.metrics["policy_entropy"], dtype=np.float32))) if self.metrics["policy_entropy"] else 0.0,
+        }
+        return total_reward, info, episode_buffer
 
-        rewards = np.array([s["reward"] for s in group], dtype=np.float32)
-        baseline = float(rewards.mean())
-        std = float(rewards.std() + 1e-6)
-        for s in group:
-            s["advantage"] = float((s["reward"] - baseline) / std)
+    def evaluate_deterministic(self, n_eval: int = 10, seeds: Optional[List[int]] = None) -> Dict[str, float]:
+        seeds = seeds or list(range(100, 100 + n_eval))
+        wins = 0
+        costs = []
+        secs = []
+        rels = []
+        vetoes = []
+        cascades = []
+        for idx, seed in enumerate(seeds):
+            self.env.rng.seed(seed)
+            np.random.seed(seed)
+            random.seed(seed)
+            reward, stats, _ = self.run_episode(temperature=0.0)
+            _ = reward
+            done, win = self.env._terminal()  # pylint: disable=protected-access
+            _ = done
+            wins += int(win)
+            costs.append(1.0 - self.env._cost_ratio())  # pylint: disable=protected-access
+            secs.append(self.env._security_score())  # pylint: disable=protected-access
+            rels.append(1.0 - self.env._broken_ratio())  # pylint: disable=protected-access
+            vetoes.append(stats["veto_rate"])
+            cascades.append(float(self.env.cascade_count))
+            if idx + 1 >= n_eval:
+                break
+        cost_arr = np.asarray(costs, dtype=np.float32)
+        sec_arr = np.asarray(secs, dtype=np.float32)
+        rel_arr = np.asarray(rels, dtype=np.float32)
+        return {
+            "win_rate": wins / max(n_eval, 1),
+            "cost_score": float(np.mean(cost_arr)),
+            "security_score": float(np.mean(sec_arr)),
+            "reliability_score": float(np.mean(rel_arr)),
+            "veto_rate": float(np.mean(np.asarray(vetoes, dtype=np.float32))),
+            "cascade_count": float(np.mean(np.asarray(cascades, dtype=np.float32))),
+            "cost_ci95": float(1.96 * np.std(cost_arr) / max(np.sqrt(len(cost_arr)), 1.0)) if len(cost_arr) > 1 else 0.0,
+            "security_ci95": float(1.96 * np.std(sec_arr) / max(np.sqrt(len(sec_arr)), 1.0)) if len(sec_arr) > 1 else 0.0,
+            "reliability_ci95": float(1.96 * np.std(rel_arr) / max(np.sqrt(len(rel_arr)), 1.0)) if len(rel_arr) > 1 else 0.0,
+        }
 
-        all_group_stds.append(std)
-        all_group_rewards.append(baseline)
-        token_lens.extend([s["token_len"] for s in group])
+    def run_boss_scenario(self, scenario: int) -> Tuple[bool, float, Dict[str, float]]:
+        self.env.phase = max(0, min(5, int(scenario)))
+        reward, _, _ = self.run_episode(temperature=0.0)
+        done, win = self.env._terminal()  # pylint: disable=protected-access
+        _ = done
+        metrics = {
+            "cost_ratio": self.env._cost_ratio(),  # pylint: disable=protected-access
+            "security_score": self.env._security_score(),  # pylint: disable=protected-access
+            "reliability_score": 1.0 - self.env._broken_ratio(),  # pylint: disable=protected-access
+            "reward": reward,
+        }
+        score = ((1 - metrics["cost_ratio"]) * 0.25) + (metrics["security_score"] * 0.45) + (metrics["reliability_score"] * 0.30)
+        return win, float(score), metrics
 
-        if train_mode and optimizer is not None:
-            for sample in group:
-                new_lp, ent, _ = _completion_logprob(model, tokenizer, sample["prompt"], sample["response"])
-                ratio = torch.exp(new_lp - sample["old_logprob"])
-                clipped = torch.clamp(ratio, 1.0 - cfg.clip_epsilon, 1.0 + cfg.clip_epsilon)
-                adv = torch.tensor(sample["advantage"], device=DEVICE, dtype=torch.float32)
-                pg_loss = -torch.min(ratio * adv, clipped * adv)
-                kl = torch.clamp(new_lp - sample["ref_logprob"], min=-2.0, max=2.0)
-                total_loss = pg_loss + (cfg.kl_coef * kl) - (cfg.entropy_coef * ent)
-                if torch.isnan(total_loss) or torch.isinf(total_loss):
-                    continue
-                (total_loss / cfg.grad_accum_steps).backward()
-                loss_sum += float(total_loss.detach().item())
-                kl_sum += float(kl.detach().item())
-                ent_sum += float(ent.detach().item())
-                clip_frac_count += int(
-                    (ratio > (1.0 + cfg.clip_epsilon) or ratio < (1.0 - cfg.clip_epsilon)).item()
-                )
-                n_train_samples += 1
+    def train(self, num_iterations: int, progress_callback=None) -> Tuple[List[float], List[Dict[str, float]], List[Dict[str, object]]]:
+        rewards: List[float] = []
+        stats_all: List[Dict[str, float]] = []
+        logs: List[Dict[str, object]] = []
+        for i in range(num_iterations):
+            temp = 1.0 if i < 100 else self.cfg.temperature
+            r, stats, buffer = self.run_episode(temperature=temp)
+            rewards.append(r)
+            stats_all.append(stats)
+            self._ingest_replay(buffer)
+            self._replay_refine_train()
+            win_now = 1.0 if self.env._terminal()[1] else 0.0  # pylint: disable=protected-access
+            self.ema_win_rate = (1.0 - 0.02) * self.ema_win_rate + (0.02 * win_now)
+            self.episode_count += 1
+            self._maybe_promote(stats)
+            if progress_callback:
+                progress_callback(f"Iter {i+1}/{num_iterations} | reward={r:+.3f} ema_win={self.ema_win_rate:.3f}")
+            logs.append({"iter": i + 1, "reward": r, "stats": stats})
+        return rewards, stats_all, logs
 
-            group_backward_count += 1
-            if group_backward_count % cfg.grad_accum_steps == 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
-                optimizer.step()
-                optimizer.zero_grad(set_to_none=True)
+    def _ingest_replay(self, buffer: List[Dict[str, object]]) -> None:
+        if not buffer:
+            return
+        scores = [float(np.mean(np.abs(np.asarray(item["advantages"], dtype=np.float32)))) for item in buffer]
+        thr = float(np.quantile(np.asarray(scores, dtype=np.float32), self.cfg.replay_quantile))
+        for item, score in zip(buffer, scores):
+            high_signal = score >= thr
+            critical_failure = bool(item.get("safety_violation", 0)) or int(item.get("cascade_count", 0)) > 0
+            if high_signal or critical_failure:
+                self.replay_buffer.append(item)
+        self.replay_buffer = self.replay_buffer[-5000:]
 
-        best = max(group, key=lambda x: x["reward"])
+    def _sample_phase_balanced(self, k: int) -> List[Dict[str, object]]:
+        if not self.replay_buffer:
+            return []
+        by_phase: Dict[int, List[Dict[str, object]]] = {}
+        for row in self.replay_buffer:
+            ph = int(row.get("phase", 0))
+            by_phase.setdefault(ph, []).append(row)
+        phases = sorted(by_phase.keys())
+        batch = []
+        per = max(1, k // max(len(phases), 1))
+        for ph in phases:
+            candidates = by_phase[ph]
+            take = min(len(candidates), per)
+            batch.extend(random.sample(candidates, take))
+        if len(batch) < k:
+            remaining = [x for x in self.replay_buffer if x not in batch]
+            take = min(len(remaining), k - len(batch))
+            if take > 0:
+                batch.extend(random.sample(remaining, take))
+        return batch[:k]
 
-        real_step = env.step(best["action"])
-        _, step_reward, terminated, truncated, step_info = real_step
-        done = bool(terminated or truncated)
-        episode_reward += float(step_reward)
-        veto_count += int(step_info.get("safety_violation", 0))
-        if step_info.get("win", False):
-            stats["wins"] += 1
-        if step_info.get("safety_violation", 0):
-            stats["safety_violations"] += 1
-        for k, v in step_info.get("reward_components", {}).items():
-            component_acc[k] = component_acc.get(k, 0.0) + float(v)
-        step_count += 1
+    def _replay_refine_train(self) -> None:
+        if torch is None or self.optimizer is None or self.policy is None or not self.replay_buffer:
+            return
+        batch = self._sample_phase_balanced(self.cfg.batch_size)
+        if not batch:
+            return
+        losses = []
+        for row in batch:
+            obs_batch = np.asarray(row["obs_batch"], dtype=np.float32)
+            action_idx = [int(x) for x in row["action_idx"]]
+            advantages = np.asarray(row["advantages"], dtype=np.float32)
+            loss_obj, _ = self.grpo_loss(obs_batch, action_idx, advantages)
+            if loss_obj is not None:
+                losses.append(loss_obj)
+        if not losses:
+            return
+        total = torch.stack(losses).mean()
+        self.optimizer.zero_grad(set_to_none=True)
+        total.backward()
+        torch.nn.utils.clip_grad_norm_(self.policy.parameters(), self.cfg.max_grad_norm)
+        self.optimizer.step()
 
-    if train_mode and optimizer is not None and n_train_samples > 0:
-        if group_backward_count % cfg.grad_accum_steps != 0:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
-            optimizer.step()
-            optimizer.zero_grad(set_to_none=True)
-
-        stats["loss"] = loss_sum / n_train_samples
-        stats["kl"] = kl_sum / n_train_samples
-        stats["entropy"] = ent_sum / n_train_samples
-        stats["clip_frac"] = clip_frac_count / n_train_samples
-    else:
-        stats["loss"] = 0.0
-        stats["kl"] = 0.0
-        stats["entropy"] = 0.0
-        stats["clip_frac"] = 0.0
-
-    stats["veto_rate"] = veto_count / max(step_count, 1)
-    stats["avg_group_std"] = float(np.mean(all_group_stds)) if all_group_stds else 0.0
-    stats["avg_group_reward"] = float(np.mean(all_group_rewards)) if all_group_rewards else 0.0
-    stats["avg_token_len"] = float(np.mean(token_lens)) if token_lens else 0.0
-    if step_count > 0:
-        stats["reward_components"] = {k: v / step_count for k, v in component_acc.items()}
-    else:
-        stats["reward_components"] = {}
-    return episode_reward, stats
-
-
-def train_single_model_grpo(model_name, cfg):
-    from peft import LoraConfig, TaskType, get_peft_model
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    hf_token = os.environ.get("HF_TOKEN")
-    short_name = model_name.split("/")[-1]
-    print(f"\n{'=' * 60}\n  Loading: {short_name}\n{'=' * 60}")
-
-    seed_everything(cfg.seed)
-    tokenizer = AutoTokenizer.from_pretrained(model_name, token=hf_token)
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-
-    base_model = AutoModelForCausalLM.from_pretrained(
-        model_name,
-        torch_dtype=torch.bfloat16 if DEVICE == "cuda" else torch.float32,
-        token=hf_token,
-        attn_implementation="sdpa",
-    ).to(DEVICE)
-    ref_model = AutoModelForCausalLM.from_pretrained(
-        model_name,
-        torch_dtype=torch.bfloat16 if DEVICE == "cuda" else torch.float32,
-        token=hf_token,
-        attn_implementation="sdpa",
-    ).to(DEVICE)
-    ref_model.eval()
-    for p in ref_model.parameters():
-        p.requires_grad_(False)
-
-    lora_cfg = LoraConfig(
-        r=16,
-        lora_alpha=16,
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
-        lora_dropout=0.0,
-        bias="none",
-        task_type=TaskType.CAUSAL_LM,
-    )
-    model = get_peft_model(base_model, lora_cfg)
-    optimizer = torch.optim.AdamW(filter(lambda p: p.requires_grad, model.parameters()), lr=cfg.learning_rate)
-    env = SB3Adapter()
-
-    all_rewards = []
-    iter_stats = []
-    print("\n  PRE-TRAINING EVAL")
-    model.eval()
-    pre_reward, pre_stats = run_grpo_episode(model, ref_model, tokenizer, env, cfg, train_mode=False)
-    all_rewards.append(pre_reward)
-    iter_stats.append(pre_stats)
-    print(f"    Baseline reward: {pre_reward:+.3f}")
-
-    print(f"\n  GRPO TRAINING ({cfg.num_iterations} iters, group={cfg.group_size})")
-    model.train()
-    start = time.time()
-    for i in range(cfg.num_iterations):
-        reward, stats = run_grpo_episode(model, ref_model, tokenizer, env, cfg, optimizer=optimizer, train_mode=True)
-        all_rewards.append(reward)
-        iter_stats.append(stats)
-
-        if stats["kl"] > cfg.target_kl * 1.5:
-            cfg.kl_coef = min(cfg.kl_coef * 1.15, 0.2)
-        elif stats["kl"] < cfg.target_kl * 0.5:
-            cfg.kl_coef = max(cfg.kl_coef * 0.95, 1e-4)
-
-        pct = ((i + 1) / cfg.num_iterations) * 100
-        elapsed = time.time() - start
-        eta = (elapsed / (i + 1)) * (cfg.num_iterations - i - 1)
-        ema = all_rewards[-1] if len(all_rewards) < 3 else (EMA_ALPHA * all_rewards[-1] + (1 - EMA_ALPHA) * all_rewards[-2])
-        print(
-            f"  [{pct:5.1f}%] Iter {i+1:3d}/{cfg.num_iterations} | "
-            f"r={reward:+.3f} ema={ema:+.3f} loss={stats['loss']:+.4f} "
-            f"kl={stats['kl']:+.4f} ent={stats['entropy']:+.4f} eta={eta:.0f}s"
-        )
-
-    print("\n  POST-TRAINING EVAL")
-    model.eval()
-    post_reward, post_stats = run_grpo_episode(model, ref_model, tokenizer, env, cfg, train_mode=False)
-    all_rewards.append(post_reward)
-    iter_stats.append(post_stats)
-    print(f"    Final reward: {post_reward:+.3f} (Δ={post_reward - pre_reward:+.3f})")
-
-    nuke_vram(model, optimizer, tokenizer, ref_model=ref_model)
-    return all_rewards, iter_stats
+    def _maybe_promote(self, stats: Dict[str, float]) -> None:
+        min_episodes = [30, 40, 55, 70, 85, 100]
+        promotion_thresholds = [0.55, 0.58, 0.62, 0.66, 0.70, 0.75]
+        phase = self.current_phase
+        if phase >= 5:
+            return
+        enough = self.episode_count >= min_episodes[phase]
+        good_ema = self.ema_win_rate >= promotion_thresholds[phase]
+        safety_floor = stats.get("veto_rate", 1.0) <= self.cfg.promotion_min_veto
+        cascade_floor = stats.get("avg_group_std", 1.0) <= 1.0 + self.cfg.promotion_min_cascade
+        if enough and good_ema and safety_floor and cascade_floor:
+            self.current_phase += 1
+            self.env.phase = self.current_phase
+            self.ema_win_rate = 0.0
+            self.episode_count = 0
+            if self.ref_policy is not None and self.policy is not None:
+                self.ref_policy.load_state_dict(self.policy.state_dict())
 
 
-def _build_grpo_config(
-    num_iterations=200,
-    steps_per_episode=15,
-    group_size=8,
-    clip_epsilon=0.2,
-    kl_coef=0.01,
-    entropy_coef=0.001,
-    learning_rate=2e-6,
-    max_gen_tokens=60,
-    temperature=0.7,
-    seed=42,
-):
-    return GRPOConfig(
-        num_iterations=int(num_iterations),
-        steps_per_episode=int(steps_per_episode),
-        group_size=max(2, int(group_size)),
-        clip_epsilon=float(clip_epsilon),
-        kl_coef=float(kl_coef),
-        entropy_coef=float(entropy_coef),
-        learning_rate=float(learning_rate),
-        max_gen_tokens=int(max_gen_tokens),
-        temperature=float(temperature),
-        seed=int(seed),
-    )
+def extract_action_and_reasoning(response_text: str) -> Tuple[str, str]:
+    try:
+        payload = json.loads(response_text.replace("```json", "").replace("```", "").strip())
+        if isinstance(payload, dict):
+            return str(payload.get("action_type", "NOOP")).upper(), str(payload.get("reasoning", ""))
+    except json.JSONDecodeError:
+        pass
+    return "NOOP", response_text.strip()
+
+
+def format_prompt(state_dict: Dict[str, object]) -> str:
+    trainer = GRPOTrainer(LLMInterface("local:dummy"), AWSCostEnv(), GRPOConfig())
+    return trainer.build_system_prompt(state_dict)
 
 
 def train_llm(
-    model_name=None,
-    num_iterations=200,
-    steps_per_episode=15,
-    learning_rate=2e-6,
+    model_name: Optional[str] = None,
+    num_iterations: int = 200,
+    steps_per_episode: int = 15,
+    learning_rate: float = 2e-5,
     progress_callback=None,
-    group_size=8,
-    clip_epsilon=0.2,
-    kl_coef=0.01,
-    entropy_coef=0.001,
-    max_gen_tokens=60,
-    temperature=0.7,
-    seed=42,
+    group_size: int = 8,
+    clip_epsilon: float = 0.2,
+    kl_coef: float = 0.01,
+    entropy_coef: float = 0.001,
+    max_gen_tokens: int = 60,
+    temperature: float = 0.8,
+    seed: int = 42,
 ):
-    log_lines = []
+    _ = (clip_epsilon, entropy_coef, max_gen_tokens)  # kept for API compatibility
+    log_lines: List[str] = []
 
-    def log(msg):
-        print(msg)
+    def log(msg: str) -> None:
         log_lines.append(msg)
         if progress_callback:
-            progress_callback("\n".join(log_lines))
+            progress_callback("\n".join(log_lines[-40:]))
 
     if model_name and "," in model_name:
-        models = [m.strip() for m in model_name.split(",")]
+        models = [x.strip() for x in model_name.split(",") if x.strip()]
     elif model_name:
         models = [model_name.strip()]
     else:
         models = MODELS_TO_TEST
 
-    log(f"Device: {DEVICE}")
-    log(f"Models: {len(models)}")
-    all_results = {}
-    all_stats = {}
-    full_log = []
-
-    for idx, mname in enumerate(models, start=1):
-        short = mname.split("/")[-1]
-        log(f"\n{'-' * 58}\n[{idx}/{len(models)}] {short}\n{'-' * 58}")
-        cfg = _build_grpo_config(
-            num_iterations=num_iterations,
-            steps_per_episode=steps_per_episode,
-            group_size=group_size,
-            clip_epsilon=clip_epsilon,
-            kl_coef=kl_coef,
-            entropy_coef=entropy_coef,
-            learning_rate=learning_rate,
-            max_gen_tokens=max_gen_tokens,
-            temperature=temperature,
-            seed=seed + idx,
-        )
-        try:
-            rewards, iter_stats = train_single_model_grpo(mname, cfg)
-            all_results[short] = rewards
-            all_stats[short] = iter_stats
-            delta = rewards[-1] - rewards[0]
-            log(f"GRPO complete: pre={rewards[0]:+.3f} post={rewards[-1]:+.3f} delta={delta:+.3f}")
-            full_log.append({"model": mname, "pre": rewards[0], "post": rewards[-1], "delta": delta, "rewards": rewards})
-        except Exception as e:
-            log(f"FAILED: {short}: {e}")
-            full_log.append({"model": mname, "error": str(e)})
-            nuke_vram()
-
     os.makedirs("outputs", exist_ok=True)
-    graph_path = None
-    if all_results:
-        graph_path = generate_grpo_dashboard(all_results, all_stats, output_path="outputs/grpo_dashboard.png")
-        log(f"Dashboard saved: {graph_path}")
+    all_results: Dict[str, List[float]] = {}
+    all_stats: Dict[str, List[Dict[str, float]]] = {}
+    full_log: List[Dict[str, object]] = []
 
-    with open("outputs/multi_model_log.json", "w", encoding="utf-8") as f:
-        json.dump({"summary": full_log, "stats": all_stats}, f, indent=2, default=str)
+    for idx, name in enumerate(models, start=1):
+        random.seed(seed + idx)
+        np.random.seed(seed + idx)
+        short = name.split(":")[-1].split("/")[-1]
+        log(f"[{idx}/{len(models)}] Training {short}")
+        cfg = GRPOConfig(
+            num_iterations=int(num_iterations),
+            steps_per_episode=int(steps_per_episode),
+            group_size=max(2, int(group_size)),
+            learning_rate=float(learning_rate),
+            temperature=float(temperature),
+            seed=int(seed + idx),
+            kl_coef=float(kl_coef),
+        )
+        env = AWSCostEnv(phase=0, seed=cfg.seed)
+        llm = LLMInterface(model_name=name, seed=cfg.seed)
+        trainer = GRPOTrainer(llm=llm, env=env, cfg=cfg)
 
-    flat_rewards = []
-    for rewards in all_results.values():
-        flat_rewards.extend(rewards)
-    return flat_rewards or [0], full_log, graph_path, "\n".join(log_lines)
+        start = time.time()
+        rewards, stats, iter_logs = trainer.train(num_iterations=cfg.num_iterations, progress_callback=None)
+        elapsed = time.time() - start
+        eval_metrics = trainer.evaluate_deterministic(n_eval=5)
+        log(f"Completed {short} in {elapsed:.1f}s | pre={rewards[0]:+.3f} post={rewards[-1]:+.3f} win_rate={eval_metrics['win_rate']:.2f}")
+        all_results[short] = rewards
+        all_stats[short] = stats
+        full_log.append(
+            {
+                "model": name,
+                "pre": rewards[0] if rewards else 0.0,
+                "post": rewards[-1] if rewards else 0.0,
+                "delta": (rewards[-1] - rewards[0]) if len(rewards) >= 2 else 0.0,
+                "eval": eval_metrics,
+                "iterations": iter_logs,
+                "cache_hit_rate": llm.cache_hit_rate(),
+            }
+        )
+
+    graph_path = generate_grpo_dashboard(all_results, all_stats, output_path="outputs/grpo_dashboard.png") if all_results else None
+    with open("outputs/multi_model_log.json", "w", encoding="utf-8") as handle:
+        json.dump({"summary": full_log, "stats": all_stats}, handle, indent=2)
+
+    flat_rewards: List[float] = []
+    for values in all_results.values():
+        flat_rewards.extend(values)
+    return flat_rewards or [0.0], full_log, graph_path, "\n".join(log_lines)

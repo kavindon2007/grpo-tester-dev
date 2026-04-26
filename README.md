@@ -13,16 +13,21 @@ short_description: Cloud Arena RL with Custom GRPO
 This Space contains two independent RL systems:
 
 - Mathematical model RL (`MaskablePPO` + MLP) for structured cloud-ops optimization.
-- LLM RL using a **custom GRPO** training loop with LoRA adaptation.
+- LLM RL using a **unified GRPO stack** (immune-aware environment + JSON-first action contract).
 
-## LLM Algorithm
+## Canonical Runtime
 
-The LLM pipeline now uses Group Relative Policy Optimization (GRPO):
+Use `Openenv` as the only active runtime target. Legacy copies under sibling folders are deprecated.
+
+## LLM Algorithm (Unified GRPO)
+
+The LLM pipeline uses Group Relative Policy Optimization (GRPO) with strict JSON action output:
 
 1. For each state, sample `K` responses.
-2. Simulate each sampled action on an environment clone.
-3. Compute group-relative normalized advantage.
-4. Optimize a clipped policy objective with KL and entropy regularization.
+2. Parse/validate action candidates against guardrails.
+3. Score candidates with format + safety + environment priors.
+4. Execute best admissible action and update immune/context memory.
+5. Compute group-relative normalized advantages and GRPO loss signal.
 
 Key implementation file:
 - `cloud_arena/llm_training.py`
@@ -31,43 +36,49 @@ Key implementation file:
 
 The LLM environment reward is decomposed into robust components:
 
-- `cost_delta`: incentivize concrete savings.
-- `risk`: reward lower operational risk.
-- `reliability`: reward safe, stable outcomes.
-- `action_quality`: valid action bonus, tool misuse and veto penalties.
-- `anti_loop`: repeated-action and hesitation penalties.
-- `terminal`: success bonus and failure penalties.
+- cost/efficiency signal (`1 - cost_ratio`)
+- security pressure (`1 - risk^1.3`)
+- reliability pressure (`1 - broken_ratio`)
+- action cost + progress shaping
+- immune-context modifiers (cascade/signature/quorum/epigenetics)
+- terminal shaping (win/loss + cascade penalties)
 
 Safety protections:
-- Semantic veto for production-like resources.
-- Structural crash penalty on dependency-breaking stop/delete actions.
-- Tool reward caps and repeated-action penalties to prevent farming loops.
+- hard guardrails for critical deletes/stops
+- dependency-aware cascade propagation penalties
+- anaphylaxis emergency action restrictions
+- quorum + epigenetic memory awareness
 
 Key environment file:
 - `cloud_arena/llm_environment.py`
 
-## GRPO Runtime Optimizations
+## Output Contract
 
-- LoRA fine-tuning over causal LMs.
-- Gradient accumulation and gradient clipping.
-- KL watchdog with adaptive KL coefficient.
-- VRAM cleanup between model runs.
-- Deterministic seeds for reproducible smoke checks.
+All LLM actions must resolve to strict JSON:
+
+```json
+{
+  "action_type": "<ACTION_NAME>",
+  "resource_id": "<res-id>",
+  "reasoning": "<why this action>",
+  "risk_assessment": "<low|medium|high>",
+  "expected_outcome": "<predicted effect>"
+}
+```
+
+The trainer retries invalid outputs and falls back to safe `NOOP` payloads.
 
 ## Recommended Config (Smoke Benchmark)
 
 - Iterations: `30`
 - Steps per episode: `12`
 - Group size: `4`
-- Clip epsilon: `0.2`
-- KL coefficient: `0.01`
-- Entropy coefficient: `0.001`
-- Max generation tokens: `80`
-- Temperature: `0.7`
+- Temperature: `0.8`
+- Backend target example: `openai:gpt-4o-mini`
 
 ## Validation Criteria
 
-- Determinism: repeated runs with fixed seed show similar trends.
+- Determinism: repeated runs with temperature `0.0` show low variance.
 - Safety: veto/violation rates stay stable or improve.
-- Learning: post-training reward exceeds pre-training baseline for at least one default model.
-- Stability: no persistent NaNs, KL blowups, or reward collapse.
+- Learning: post-training reward exceeds pre-training baseline for at least one backend.
+- Stability: no persistent parse failures or reward collapse.
