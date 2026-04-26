@@ -7,18 +7,15 @@ matplotlib>=3.7.0
 gradio>=4.0.0
 
 # ── LLM GRPO Runtime ───────────────────────────────────────
-torch>=2.2.0
 transformers>=4.44.0
 accelerate>=0.33.0
 peft>=0.12.0
 sentencepiece>=0.1.99
+vllm>=0.8.3,<1.0
 
 # Optional provider SDKs for hosted backends
 openai>=1.40.0
 anthropic>=0.34.0
 
-# Optional high-throughput local backend
-# Install `vllm` only on compatible GPU images.
-
-# Optional local quantization path
-bitsandbytes>=0.43.0
+# Optional local quantization path was removed from the default L4 build to
+# keep the vLLM dependency graph simpler and reduce Space build risk.
