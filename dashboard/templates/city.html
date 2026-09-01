@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>City Builder Simulation</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* Isometric container */
+        .iso-grid {
+            transform: rotateX(60deg) rotateZ(45deg);
+            transform-style: preserve-3d;
+            display: grid;
+            grid-template-columns: repeat(3, 120px);
+            grid-template-rows: repeat(3, 120px);
+            gap: 40px;
+            margin: auto;
+        }
+
+        .grid-cell {
+            position: relative;
+            width: 120px;
+            height: 120px;
+            transform-style: preserve-3d;
+        }
+
+        .empty-cell {
+            width: 100%;
+            height: 100%;
+            border: 2px dashed rgba(56, 189, 248, 0.1);
+            background: rgba(15, 23, 42, 0.4);
+            border-radius: 4px;
+        }
+
+        /* Building base */
+        .building {
+            --height: 50px;
+            width: 120px;
+            height: 120px;
+            position: relative;
+            transform-style: preserve-3d;
+            transition: all 0.5s ease;
+        }
+
+        /* Building Demolish Animation */
+        .building.demolishing {
+            transform: scale(0.1) translateZ(-50px);
+            opacity: 0;
+        }
+
+        .building > .face {
+            position: absolute;
+            border: 1px solid rgba(255, 255, 255, 0.15);
+            transition: all 0.5s ease;
+        }
+
+        /* Top Face */
+        .building > .top {
+            width: 120px;
+            height: 120px;
+            transform: translateZ(var(--height));
+            background: rgba(30, 41, 59, 0.95);
+        }
+
+        /* Front Face */
+        .building > .front {
+            width: 120px;
+            height: var(--height);
+            bottom: 0;
+            transform-origin: bottom;
+            transform: rotateX(-90deg);
+            background-image: 
+                linear-gradient(rgba(255,255,255,0.15) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(255,255,255,0.15) 1px, transparent 1px);
+            background-size: 24px 24px;
+        }
+
+        /* Right Face */
+        .building > .right {
+            width: var(--height);
+            height: 120px;
+            left: 120px;
+            transform-origin: left;
+            transform: rotateY(90deg);
+            background-image: 
+                linear-gradient(rgba(255,255,255,0.15) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(255,255,255,0.15) 1px, transparent 1px);
+            background-size: 24px 24px;
+        }
+
+        /* Healthy State (Green) */
+        .building.healthy > .front, .building.healthy > .right {
+            background-color: rgba(16, 185, 129, 0.25);
+            box-shadow: inset 0 0 15px rgba(16, 185, 129, 0.6);
+        }
+        .building.healthy > .top {
+            background-color: rgba(16, 185, 129, 0.5);
+        }
+
+        /* Overload State (Flashing Orange/Yellow) */
+        @keyframes flash-windows {
+            0% { background-color: rgba(245, 158, 11, 0.3); box-shadow: inset 0 0 10px rgba(245,158,11,0.5); }
+            100% { background-color: rgba(245, 158, 11, 0.8); box-shadow: inset 0 0 25px rgba(245,158,11,1); }
+        }
+        .building.overload > .front, .building.overload > .right {
+            animation: flash-windows 0.6s infinite alternate;
+        }
+        .building.overload > .top {
+            background-color: rgba(245, 158, 11, 0.7);
+        }
+
+        /* Failed State (Pulsing Red) */
+        @keyframes pulse-red {
+            0% { background-color: rgba(225, 29, 72, 0.3); box-shadow: inset 0 0 10px rgba(225,29,72,0.6); }
+            100% { background-color: rgba(225, 29, 72, 0.7); box-shadow: inset 0 0 35px rgba(225,29,72,1); }
+        }
+        .building.failed > .front, .building.failed > .right {
+            animation: pulse-red 0.8s infinite alternate;
+        }
+        .building.failed > .top {
+            background-color: rgba(225, 29, 72, 0.8);
+        }
+
+        /* Abandoned State (Dim Grey) */
+        .building.abandoned > .front, .building.abandoned > .right {
+            background-image: none;
+            background-color: rgba(71, 85, 105, 0.8);
+            border-color: rgba(100, 116, 139, 0.3);
+        }
+        .building.abandoned > .top {
+            background-color: rgba(51, 65, 85, 0.95);
+        }
+
+        /* Floating Label */
+        .label-container {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            /* Offset z to be above the building */
+            transform: translateZ(calc(var(--height) + 30px)) rotateZ(-45deg) rotateX(-60deg);
+            transition: all 0.5s ease;
+            pointer-events: none;
+        }
+
+        .label-text {
+            transform: translate(-50%, -50%);
+            background: rgba(15, 23, 42, 0.85);
+            border: 1px solid rgba(56, 189, 248, 0.4);
+            padding: 4px 10px;
+            border-radius: 4px;
+            color: #fff;
+            font-family: monospace;
+            font-size: 11px;
+            white-space: nowrap;
+            text-align: center;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.5);
+            text-shadow: 0 0 5px rgba(255,255,255,0.5);
+        }
+        
+        /* Neon grid floor effect */
+        main::before {
+            content: '';
+            position: absolute;
+            inset: 0;
+            background-image: 
+                linear-gradient(rgba(56, 189, 248, 0.05) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(56, 189, 248, 0.05) 1px, transparent 1px);
+            background-size: 60px 60px;
+            transform: perspective(1000px) rotateX(60deg) scale(2);
+            transform-origin: top center;
+            pointer-events: none;
+            z-index: 0;
+        }
+
+        /* Active Panel pulsing for simulation */
+        .active-panel-red {
+            animation: pulse-border-red 1s infinite alternate;
+        }
+        @keyframes pulse-border-red {
+            from { border-color: rgba(225, 29, 72, 0.3); box-shadow: 0 0 0 rgba(225,29,72,0); }
+            to { border-color: rgba(225, 29, 72, 0.8); box-shadow: inset 0 0 40px rgba(225,29,72,0.1), 0 0 20px rgba(225,29,72,0.4); }
+        }
+        
+        .active-panel-blue {
+            animation: pulse-border-blue 1s infinite alternate;
+        }
+        @keyframes pulse-border-blue {
+            from { border-color: rgba(34, 211, 238, 0.3); box-shadow: 0 0 0 rgba(34,211,238,0); }
+            to { border-color: rgba(34, 211, 238, 0.8); box-shadow: inset 0 0 40px rgba(34,211,238,0.1), 0 0 20px rgba(34,211,238,0.4); }
+        }
+
+        /* Simulated button press */
+        .sim-active {
+            transform: scale(0.95);
+            filter: brightness(1.2);
+        }
+    </style>
+</head>
+<body class="bg-slate-950 text-white h-screen overflow-hidden flex flex-col font-sans">
+    <!-- Top HUD -->
+    <header class="h-16 border-b border-slate-800 flex items-center justify-between px-8 bg-slate-950/80 z-20 backdrop-blur-md shadow-[0_4px_30px_rgba(0,0,0,0.5)]">
+        <div class="flex flex-col">
+            <span class="text-[10px] text-slate-400 font-bold uppercase tracking-widest">City Uptime</span>
+            <span id="uptime" class="text-2xl font-mono text-emerald-400 font-bold drop-shadow-[0_0_8px_rgba(52,211,153,0.8)]">99.98%</span>
+        </div>
+        <div class="text-center flex flex-col">
+            <span class="text-[10px] text-slate-400 font-bold uppercase tracking-widest">City Tax Drain</span>
+            <span id="tax" class="text-2xl font-mono text-rose-400 font-bold drop-shadow-[0_0_8px_rgba(251,113,133,0.8)]">$850/hr</span>
+        </div>
+        <div class="text-right flex flex-col">
+            <span class="text-[10px] text-slate-400 font-bold uppercase tracking-widest">Disaster Points</span>
+            <span id="dp" class="text-2xl font-mono text-amber-400 font-bold drop-shadow-[0_0_8px_rgba(251,191,36,0.8)]">3</span>
+        </div>
+    </header>
+
+    <div class="flex-1 flex relative">
+        <!-- Left Sidebar (Saboteur) -->
+        <aside id="panel-red" class="w-72 border-r border-slate-800 bg-slate-900/90 p-6 flex flex-col gap-4 z-20 backdrop-blur-lg relative transition-all duration-300">
+            <h2 class="text-xl font-bold text-rose-500 border-b border-rose-500/30 pb-3 mb-2 flex items-center gap-2 drop-shadow-[0_0_5px_rgba(244,63,94,0.5)]">
+                <span>⚠️</span> Disaster Control
+            </h2>
+            <button id="btn-gridlock" onclick="triggerGridlock()" class="group bg-amber-950/40 hover:bg-amber-900/60 text-amber-200 border border-amber-700/50 p-4 rounded-xl text-left transition-all shadow-[0_4px_15px_rgba(0,0,0,0.3)] hover:shadow-[0_0_20px_rgba(217,119,6,0.4)] hover:-translate-y-1">
+                <div class="font-bold text-md mb-1 flex items-center gap-2"><span>🌪️</span> Traffic Gridlock</div>
+                <div class="text-amber-400/60 text-xs">Surge API traffic to overload.</div>
+            </button>
+            <button id="btn-arson" onclick="triggerArson()" class="group bg-rose-950/40 hover:bg-rose-900/60 text-rose-200 border border-rose-700/50 p-4 rounded-xl text-left transition-all shadow-[0_4px_15px_rgba(0,0,0,0.3)] hover:shadow-[0_0_20px_rgba(225,29,72,0.4)] hover:-translate-y-1">
+                <div class="font-bold text-md mb-1 flex items-center gap-2"><span>🔥</span> Arson / Malware</div>
+                <div class="text-rose-400/60 text-xs">Corrupt the main database.</div>
+            </button>
+            <button id="btn-zoning" onclick="triggerZoning()" class="group bg-purple-950/40 hover:bg-purple-900/60 text-purple-200 border border-purple-700/50 p-4 rounded-xl text-left transition-all shadow-[0_4px_15px_rgba(0,0,0,0.3)] hover:shadow-[0_0_20px_rgba(147,51,234,0.4)] hover:-translate-y-1">
+                <div class="font-bold text-md mb-1 flex items-center gap-2"><span>🏗️</span> Zoning Violation</div>
+                <div class="text-purple-400/60 text-xs">Spawn rogue expensive building.</div>
+            </button>
+        </aside>
+
+        <!-- Main Viewport -->
+        <main class="flex-1 relative overflow-hidden bg-[radial-gradient(ellipse_at_center,_var(--tw-gradient-stops))] from-slate-900 via-slate-950 to-black z-10 flex flex-col items-center justify-center">
+            <!-- Grid Container for Isometric view -->
+            <div id="city-grid" class="iso-grid z-10 mt-16">
+                <!-- Buildings injected by JS -->
+            </div>
+        </main>
+
+        <!-- Right Sidebar (City Planner) -->
+        <aside id="panel-blue" class="w-80 border-l border-slate-800 bg-slate-900/90 p-6 flex flex-col z-20 backdrop-blur-lg relative shadow-[-10px_0_30px_rgba(0,0,0,0.5)] transition-all duration-300">
+
+            
+            <button id="btn-policy" onclick="executePolicy()" class="bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white font-bold py-5 px-4 rounded-xl shadow-[0_0_25px_rgba(34,211,238,0.4)] transition-all active:scale-95 mb-6 text-sm flex items-center justify-center gap-2 uppercase tracking-wide">
+                <span>⚡</span> Execute Policy Step
+            </button>
+
+            <div class="flex-1 flex flex-col min-h-0">
+                <div class="text-[10px] text-slate-400 font-bold uppercase tracking-widest mb-2">Decision Log</div>
+                <div id="log-window" class="flex-1 overflow-y-auto bg-slate-950/80 rounded-lg border border-slate-800 p-4 flex flex-col gap-3 font-mono text-[11px] shadow-inner custom-scrollbar">
+                    <div class="text-cyan-600/50 italic flex gap-2"><span class="opacity-50">[SYS]</span> System initialized. Awaiting policies...</div>
+                </div>
+            </div>
+        </aside>
+    </div>
+
+    <style>
+        /* Custom scrollbar for log */
+        .custom-scrollbar::-webkit-scrollbar { width: 6px; }
+        .custom-scrollbar::-webkit-scrollbar-track { background: rgba(15,23,42,0.5); }
+        .custom-scrollbar::-webkit-scrollbar-thumb { background: rgba(56,189,248,0.3); border-radius: 10px; }
+    </style>
+
+    <script>
+        let buildingsData = {
+            'api': { id: 'API-Gateway', cost: 120, health: 'healthy', floors: 2, row: 1, col: 1 },
+            'db': { id: 'DB-Master', cost: 380, health: 'healthy', floors: 4, row: 2, col: 3 },
+            'worker': { id: 'Worker-Node', cost: 90, health: 'healthy', floors: 1, row: 3, col: 1 },
+            'frontend': { id: 'Frontend-App', cost: 150, health: 'healthy', floors: 3, row: 3, col: 2 },
+            'storage': { id: 'Blob-Storage', cost: 50, health: 'healthy', floors: 1, row: 1, col: 2 }
+        };
+        let disasterPoints = 3;
+        let rogueCounter = 1;
+
+        function updateHUD() {
+            let totalCost = Object.values(buildingsData).reduce((sum, b) => sum + (b.floors * b.cost), 0);
+            document.getElementById('tax').innerText = `$${totalCost}/hr`;
+            document.getElementById('dp').innerText = disasterPoints;
+            
+            let badStates = Object.values(buildingsData).filter(b => b.health === 'failed' || b.health === 'overload').length;
+            let uptime = 99.98 - (badStates * 14.32);
+            document.getElementById('uptime').innerText = Math.max(0, uptime).toFixed(2) + '%';
+            
+            // Pulse effect on HUD if low uptime
+            if(uptime < 80) {
+                document.getElementById('uptime').classList.add('text-rose-400', 'animate-pulse');
+                document.getElementById('uptime').classList.remove('text-emerald-400');
+            } else {
+                document.getElementById('uptime').classList.remove('text-rose-400', 'animate-pulse');
+                document.getElementById('uptime').classList.add('text-emerald-400');
+            }
+        }
+
+        function renderBuildings() {
+            const grid = document.getElementById('city-grid');
+            grid.innerHTML = '';
+            
+            for(let r=1; r<=3; r++) {
+                for(let c=1; c<=3; c++) {
+                    let bKey = Object.keys(buildingsData).find(k => buildingsData[k].row === r && buildingsData[k].col === c);
+                    
+                    let cell = document.createElement('div');
+                    cell.className = 'grid-cell';
+                    
+                    if (bKey) {
+                        let b = buildingsData[bKey];
+                        let bDiv = document.createElement('div');
+                        bDiv.className = `building ${b.health}`;
+                        // Base height per floor is 50px
+                        bDiv.style.setProperty('--height', `${b.floors * 50}px`);
+                        bDiv.id = `building-${bKey}`;
+                        
+                        bDiv.innerHTML = `
+                            <div class="face front"></div>
+                            <div class="face right"></div>
+                            <div class="face top"></div>
+                            <div class="label-container">
+                                <div class="label-text">
+                                    <span class="text-cyan-300 font-bold">${b.id}</span><br/>
+                                    <span class="opacity-80">$${b.cost * b.floors}/hr</span>
+                                </div>
+                            </div>
+                        `;
+                        cell.appendChild(bDiv);
+                    } else {
+                        cell.innerHTML = `<div class="empty-cell"></div>`;
+                    }
+                    grid.appendChild(cell);
+                }
+            }
+        }
+
+        function logMsg(msg, type='info') {
+            const log = document.getElementById('log-window');
+            const d = document.createElement('div');
+            const colors = {
+                'info': 'text-cyan-300',
+                'warn': 'text-amber-400',
+                'error': 'text-rose-400',
+                'success': 'text-emerald-400'
+            };
+            const prefixes = {
+                'info': '<span class="opacity-50">[SYS]</span> ',
+                'warn': '<span class="opacity-80 font-bold">⚠️ [WARN]</span> ',
+                'error': '<span class="opacity-80 font-bold">🚨 [CRIT]</span> ',
+                'success': '<span class="opacity-80 font-bold">✅ [EXEC]</span> '
+            };
+            
+            d.className = `${colors[type]} leading-relaxed border-l-2 border-current pl-3 py-1.5 bg-slate-900/50 rounded-r`;
+            d.innerHTML = `${prefixes[type]} ${msg}`;
+            
+            // Insert at bottom and scroll down
+            log.appendChild(d);
+            log.scrollTop = log.scrollHeight;
+        }
+
+        function triggerGridlock() {
+            if (disasterPoints < 1) return;
+            if (buildingsData['api'] && buildingsData['api'].health !== 'overload') {
+                buildingsData['api'].health = 'overload';
+                logMsg("Traffic Gridlock initiated. API-Gateway overloaded.", "warn");
+                disasterPoints--;
+                renderBuildings();
+                updateHUD();
+            }
+        }
+
+        function triggerArson() {
+            if (disasterPoints < 1) return;
+            if (buildingsData['db'] && buildingsData['db'].health !== 'failed') {
+                buildingsData['db'].health = 'failed';
+                logMsg("Arson detected. DB-Master corrupted and failing.", "error");
+                disasterPoints--;
+                renderBuildings();
+                updateHUD();
+            }
+        }
+
+        function triggerZoning() {
+            if (disasterPoints < 1) return;
+            let empty = null;
+            for(let r=1; r<=3; r++){
+                for(let c=1; c<=3; c++){
+                    if (!Object.keys(buildingsData).find(k => buildingsData[k].row===r && buildingsData[k].col===c)) {
+                        empty = {row: r, col: c};
+                        break;
+                    }
+                }
+                if (empty) break;
+            }
+            
+            if (empty) {
+                let key = 'rogue' + rogueCounter;
+                buildingsData[key] = {
+                    id: 'Rogue-Crypto-' + rogueCounter,
+                    cost: 250,
+                    health: 'abandoned',
+                    floors: 3,
+                    row: empty.row,
+                    col: empty.col
+                };
+                rogueCounter++;
+                logMsg("Zoning Violation! Spawning expensive orphaned resources.", "warn");
+                disasterPoints--;
+                renderBuildings();
+                updateHUD();
+            }
+        }
+
+        function executePolicy() {
+            logMsg("Executing City Planning Policy...", "info");
+            
+            setTimeout(() => {
+                let actionsTaken = 0;
+                let gridUpdated = false;
+                
+                // 1. Fix failed DB
+                if (buildingsData['db'] && buildingsData['db'].health === 'failed') {
+                    buildingsData['db'].health = 'healthy';
+                    logMsg("Patched DB-Master. Fire extinguished.", "success");
+                    actionsTaken++;
+                    gridUpdated = true;
+                }
+                
+                // 2. Fix overloaded API by adding capacity
+                else if (buildingsData['api'] && buildingsData['api'].health === 'overload') {
+                    buildingsData['api'].health = 'healthy';
+                    buildingsData['api'].floors += 1;
+                    logMsg(`Added 1 floor to API-Gateway to handle traffic gridlock. Capacity increased.`, "success");
+                    actionsTaken++;
+                    gridUpdated = true;
+                }
+                
+                // 3. Demolish abandoned/rogue buildings
+                else {
+                    let demolishedKey = null;
+                    for (let k in buildingsData) {
+                        if (buildingsData[k].health === 'abandoned') {
+                            demolishedKey = k;
+                            break;
+                        }
+                    }
+                    if (demolishedKey) {
+                        let id = buildingsData[demolishedKey].id;
+                        let cost = buildingsData[demolishedKey].cost * buildingsData[demolishedKey].floors;
+                        
+                        // Add demolish animation class before deleting
+                        let bElement = document.getElementById(`building-${demolishedKey}`);
+                        if (bElement) {
+                            bElement.classList.add('demolishing');
+                            setTimeout(() => {
+                                delete buildingsData[demolishedKey];
+                                renderBuildings();
+                                updateHUD();
+                            }, 400);
+                        } else {
+                            delete buildingsData[demolishedKey];
+                            gridUpdated = true;
+                        }
+                        
+                        logMsg(`Demolished abandoned ${id}. Saved $${cost}/hr in tax drain.`, "success");
+                        actionsTaken++;
+                    }
+                    
+                    // 4. Optimize healthy but over-provisioned
+                    else if (buildingsData['db'] && buildingsData['db'].floors > 4) {
+                        buildingsData['db'].floors -= 1;
+                        logMsg("Downscaled DB-Master by 1 floor to optimize taxes.", "success");
+                        actionsTaken++;
+                        gridUpdated = true;
+                    }
+                    else if (buildingsData['api'] && buildingsData['api'].floors > 2) {
+                        buildingsData['api'].floors -= 1;
+                        logMsg("Downscaled API-Gateway by 1 floor to optimize taxes.", "success");
+                        actionsTaken++;
+                        gridUpdated = true;
+                    }
+                }
+                
+                // 5. Replenish DP periodically (every AI step adds a chance)
+                if (disasterPoints < 3) {
+                    disasterPoints++;
+                    logMsg("Recharging Disaster Points.", "info");
+                }
+                
+                if (actionsTaken === 0) {
+                    logMsg("City is optimal. No actions needed.", "info");
+                }
+                
+                if (gridUpdated) {
+                    renderBuildings();
+                    updateHUD();
+                } else if (actionsTaken > 0) {
+                    // Update HUD anyway for DP
+                    updateHUD();
+                }
+                
+            }, 600);
+        }
+
+        let simInterval = null;
+        let isRedTurn = true;
+
+        function simPressButton(btnId) {
+            const btn = document.getElementById(btnId);
+            if(btn) {
+                btn.classList.add('sim-active');
+                setTimeout(() => btn.classList.remove('sim-active'), 300);
+            }
+        }
+
+        function simulationTick() {
+            const panelRed = document.getElementById('panel-red');
+            const panelBlue = document.getElementById('panel-blue');
+
+            if (isRedTurn) {
+                panelBlue.classList.remove('active-panel-blue');
+                panelRed.classList.add('active-panel-red');
+                
+                // Only act if we have DP
+                if (disasterPoints > 0) {
+                    const actions = ['btn-gridlock', 'btn-arson', 'btn-zoning'];
+                    const action = actions[Math.floor(Math.random() * actions.length)];
+                    simPressButton(action);
+                    
+                    if (action === 'btn-gridlock') triggerGridlock();
+                    else if (action === 'btn-arson') triggerArson();
+                    else triggerZoning();
+                } else {
+                    logMsg("Red Team skipped turn (insufficient DP).", "info");
+                }
+            } else {
+                panelRed.classList.remove('active-panel-red');
+                panelBlue.classList.add('active-panel-blue');
+                
+                simPressButton('btn-policy');
+                executePolicy();
+            }
+            
+            isRedTurn = !isRedTurn;
+        }
+
+        window.onload = () => {
+            renderBuildings();
+            updateHUD();
+            
+            logMsg("Autonomous Simulation Initiated.", "success");
+            simInterval = setInterval(simulationTick, 1000);
+            simulationTick();
+        };
+    </script>
+</body>
+</html>

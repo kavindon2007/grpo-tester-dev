@@ -81,6 +81,14 @@ def monitor_page():
     return HTMLResponse("<h2>Dashboard not found. Ensure dashboard/templates/index.html exists.</h2>")
 
 
+@fastapi_app.get("/city")
+def city_page():
+    html_path = Path("dashboard/templates/city.html")
+    if html_path.exists():
+        return HTMLResponse(html_path.read_text(encoding="utf-8"))
+    return HTMLResponse("<h2>City Builder not found. Ensure dashboard/templates/city.html exists.</h2>")
+
+
 # ── Mathematical Model Training ──────────────────────────────────────────────
 
 def run_math_training(timesteps):
@@ -214,6 +222,13 @@ with gr.Blocks(title="Cloud Arena RL") as demo:
                 grpo_temp,
             ],
             outputs=[llm_output, llm_img],
+        )
+
+    with gr.Tab("🏙️ City Simulation"):
+        gr.HTML(
+            '<iframe src="/city" '
+            'style="width:100%;height:85vh;border:none;border-radius:8px;" '
+            'allow="fullscreen"></iframe>'
         )
 
     with gr.Tab("📊 Live Monitor"):
